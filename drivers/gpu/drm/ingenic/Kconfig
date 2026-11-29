@@ -43,6 +43,15 @@ config DRM_INGENIC_X1000_SLCDC_DEBUG
 
 endif
 
+config DRM_INGENIC_R2
+	tristate "DRM support for HiBy R2 II SLCD (DT-configurable)"
+	depends on OF
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	help
+	  KMS driver for the X1000 SLCD controller with all board-specific
+	  register and descriptor values supplied through the device tree.
+
 config DRM_INGENIC_IPU
 	bool "IPU support for Ingenic SoCs"
 	help
