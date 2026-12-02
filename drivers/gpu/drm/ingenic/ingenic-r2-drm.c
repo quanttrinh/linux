@@ -168,6 +168,7 @@ struct ingenic_slcd_display {
 	u32 bus_max_speed;
 	u32 pio_clock;
 	u32 lcd_lpcdr;
+	u32 dma_lpcdr;
 	u32 init_mcfg_new;
 	u32 init_mctrl;
 
@@ -244,6 +245,7 @@ struct ingenic_slcd_drm {
 	// Hardware stuff
 	struct device *dev;
 	struct regmap *map;
+	void __iomem *base;
 	struct clk *clk_lcd;
 	void __iomem *cgu;
 
@@ -257,6 +259,10 @@ struct ingenic_slcd_drm {
 	dma_addr_t frame_dma;
 	size_t frame_size;
 	unsigned int frame_pitch;
+
+	/* DMA source: same rotated word order that PIO emits. */
+	void *dma_src_cpu;
+	dma_addr_t dma_src_dma;
 	struct mutex tx_lock;
 
 	struct delayed_work hotplug_work;
@@ -425,6 +431,16 @@ static inline void r2drm_pio_write_data32(struct ingenic_slcd_drm *priv, u32 dat
 	regmap_write(priv->map, JZ_REG_SLCD_MDATA, dat);
 }
 
+/* Hot path: direct MMIO with a tight FIFO-busy check. regmap plus the
+ * poll helper's sleep dominated the per-pixel cost. */
+static inline void r2drm_pio_write_data_fast(struct ingenic_slcd_drm *priv,
+					     u32 dat)
+{
+	while (readl(priv->base + JZ_REG_SLCD_MSTATE) & JZ_SLCD_MSTATE_BUSY)
+		cpu_relax();
+	writel(dat, priv->base + JZ_REG_SLCD_MDATA);
+}
+
 static inline void r2drm_set_pio_mode(struct ingenic_slcd_drm *priv)
 {
 	// Reduce clock speed when PIO mode
@@ -458,7 +474,10 @@ static inline void r2drm_set_dma_mode(struct ingenic_slcd_drm *priv)
 	// Peripheral clock speed is double of bus speed
 	// See X1000_PM.pdf p.87
 	clk_set_rate(priv->clk_lcd, priv->disp.bus_max_speed * 2);
-	r2drm_commit_clock(priv);
+	if (priv->disp.dma_lpcdr && priv->cgu)
+		writel(priv->disp.dma_lpcdr, priv->cgu + 0x64);
+	else
+		r2drm_commit_clock(priv);
 
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, JZ_SLCD_MCTRL_NOT_USE_TE,
 		priv->disp.use_te ? 0 : JZ_SLCD_MCTRL_NOT_USE_TE);
@@ -522,9 +541,10 @@ static void r2drm_configure_hwdesc(struct ingenic_slcd_drm *priv)
 	} else if (sf == 2) {
 		hd[0].cpos = 2;
 	} else {
-		/* Stock U-Boot sends four 0x2C bytes with cpos=0 in 16-bit
-		 * MCU mode; a single 0x2C does not update the panel. */
-		hd[0].cpos = 0;
+		/* Live stock jzfb chain: command descriptor has cpos/CNUM=1
+		 * and cmd=0x24000001, so the DMA chain itself emits the
+		 * 0x2C2C2C2C write-memory command before the pixel data. */
+		hd[0].cpos = 1;
 		write_cmd = 0x2c2c2c2c;
 	}
 
@@ -767,6 +787,44 @@ static int r2drm_wait_eof(struct ingenic_slcd_drm *priv)
 					100, 500 * USEC_PER_MSEC);
 }
 
+static void r2drm_dma_trace(struct ingenic_slcd_drm *priv, const char *tag)
+{
+	u32 ctrl, state, da0, mcfg, mcfgn, mctrl, mstate;
+
+	if (!priv->disp.debug)
+		return;
+
+	regmap_read(priv->map, JZ_REG_LCD_CTRL, &ctrl);
+	regmap_read(priv->map, JZ_REG_LCD_STATE, &state);
+	regmap_read(priv->map, JZ_REG_LCD_DA0, &da0);
+	regmap_read(priv->map, JZ_REG_SLCD_MCFG, &mcfg);
+	regmap_read(priv->map, JZ_REG_SLCD_MCFG_NEW, &mcfgn);
+	regmap_read(priv->map, JZ_REG_SLCD_MCTRL, &mctrl);
+	regmap_read(priv->map, JZ_REG_SLCD_MSTATE, &mstate);
+	dev_info(priv->dev,
+		 "dma[%s] ctrl=%08x state=%08x da0=%08x mcfg=%08x mcfgn=%08x mctrl=%08x mstate=%08x\n",
+		 tag, ctrl, state, da0, mcfg, mcfgn, mctrl, mstate);
+}
+
+static void r2drm_dma_trace_desc(struct ingenic_slcd_drm *priv)
+{
+	struct ingenic_dma_hwdesc *hd = priv->dma_hwdescs->hwdesc;
+	int i;
+
+	if (!priv->disp.debug)
+		return;
+
+	for (i = 0; i < 3; i++)
+		dev_info(priv->dev,
+			 "dma desc[%d] next=%08x addr=%08x id=%08x cmd=%08x off=%08x pw=%08x cpos=%08x size=%08x\n",
+			 i, hd[i].next, hd[i].addr, hd[i].id, hd[i].cmd,
+			 hd[i].offsize, hd[i].pagewidth, hd[i].cpos,
+			 hd[i].descsize);
+	dev_info(priv->dev, "dma src[0..3]=%08x %08x %08x %08x\n",
+		 ((u32 *)priv->dma_src_cpu)[0], ((u32 *)priv->dma_src_cpu)[1],
+		 ((u32 *)priv->dma_src_cpu)[2], ((u32 *)priv->dma_src_cpu)[3]);
+}
+
 static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 {
 	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
@@ -774,6 +832,8 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	int ret;
 
 	mutex_lock(&priv->tx_lock);
+
+	r2drm_dma_trace(priv, "A-before");
 
 	/* 1. Freeze the inherited/previous transfer. */
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
@@ -787,21 +847,13 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	}
 	rt->dma_running = false;
 
-	/* 2. Known PIO state, then the board preparation: full-screen window
-	 * (0x2a/0x2b), bridge tail, and 0x2c write-memory start. Without the
-	 * window the panel's stale write pointer scrolls the image. */
-	rt->in_dma_mode = false;
-	r2drm_set_pio_mode(priv);
-	r2drm_dma_pre_hook(priv);
-	ret = r2drm_poll_busy_timeout(priv);
-	if (ret) {
-		dev_err(priv->dev, "tx: PIO drain timeout\n");
-		goto out_stop;
-	}
-
-	/* 3. Known DMA state; controller off so DA0 can be reloaded. */
+	/* 2/3. Stock model: do not replay the PIO window/0x2C preparation
+	 * here. The stock jzfb_pan_display only does MCTRL |= 6 on the
+	 * existing chain; the bridge state comes from the U-Boot init.
+	 * Enter DMA mode and load our descriptors once. */
 	rt->in_dma_mode = false;
 	r2drm_set_dma_mode(priv);
+	r2drm_dma_trace(priv, "C-dma-mode");
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_DMASTART | JZ_SLCD_MCTRL_DMATXEN, 0);
 	r2drm_quick_disable(priv);
@@ -812,6 +864,8 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 			   rt->dtimes_dma | JZ_SLCD_MCFGNEW_FMT_CONV);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_NOT_USE_TE, JZ_SLCD_MCTRL_NOT_USE_TE);
+	r2drm_dma_trace_desc(priv);
+	r2drm_dma_trace(priv, "D-before-start");
 
 	/* 4. Rockbox start order: MODE|START, wait BUSY, TX_EN, DA0, ENABLE. */
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
@@ -844,6 +898,7 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	regmap_read(priv->map, JZ_REG_SLCD_MCTRL, &mctrl);
 	if (priv->disp.debug)
 		dev_info(priv->dev, "tx: ok mctrl=%08x\n", mctrl);
+	r2drm_dma_trace(priv, "E-done");
 	rt->dma_running = true;
 	rt->tx_owned = true;
 	mutex_unlock(&priv->tx_lock);
@@ -1092,6 +1147,7 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 	disp->bus_max_speed = r2drm_property_value(dev, "bus-max-speed");
 	disp->pio_clock = r2drm_property_value(dev, "pio-clock");
 	disp->lcd_lpcdr = r2drm_property_value(dev, "lcd-lpcdr");
+	disp->dma_lpcdr = r2drm_property_value(dev, "dma-lpcdr");
 	disp->init_mcfg_new = r2drm_property_value(dev, "init-mcfg-new");
 	disp->init_mctrl = r2drm_property_value(dev, "init-mctrl");
 	disp->use_pio = r2drm_property_value(dev, "use-pio");
@@ -1360,7 +1416,7 @@ static int r2drm_pio_fill(struct ingenic_slcd_drm *priv, u32 color)
 	r2drm_pio_set_window(priv);
 	r2drm_pio_write_command(priv, 0x2c2c);
 	for (i = 0; i < (unsigned)priv->disp.width * priv->disp.height; i++)
-		r2drm_pio_write_data32(priv, color & 0x00ffffff);
+		r2drm_pio_write_data_fast(priv, color & 0x00ffffff);
 	ret = r2drm_poll_busy_timeout(priv);
 
 	mutex_unlock(&priv->tx_lock);
@@ -1418,13 +1474,59 @@ static int r2drm_pio_frame(struct ingenic_slcd_drm *priv)
 				break;
 			}
 			p = src[sy * W + sx];
-			r2drm_pio_write_data32(priv, p & 0x00ffffff);
+			r2drm_pio_write_data_fast(priv, p & 0x00ffffff);
 		}
 	}
 	ret = r2drm_poll_busy_timeout(priv);
 
 	mutex_unlock(&priv->tx_lock);
 	return ret;
+}
+
+/* Build the exact word stream PIO would emit, for the DMA source. */
+static int r2drm_prepare_dma_source(struct ingenic_slcd_drm *priv)
+{
+	const u32 *src = priv->frame_cpu;
+	u32 *dst = priv->dma_src_cpu;
+	unsigned W = priv->disp.width;
+	unsigned H = priv->disp.height;
+	unsigned rot = priv->disp.pio_rotation % 360;
+	unsigned ow = (rot == 90 || rot == 270) ? H : W;
+	unsigned oh = (rot == 90 || rot == 270) ? W : H;
+	unsigned i;
+
+	if (!dst)
+		return -ENOMEM;
+
+	for (i = 0; i < ow * oh; i++) {
+		unsigned ox = i % ow, oy = i / ow;
+		unsigned sx, sy;
+
+		switch (rot) {
+		case 90:
+			sx = oy;
+			sy = H - 1 - ox;
+			break;
+		case 180:
+			sx = W - 1 - ox;
+			sy = H - 1 - oy;
+			break;
+		case 270:
+			sx = W - 1 - oy;
+			sy = ox;
+			break;
+		default:
+			sx = ox;
+			sy = oy;
+			break;
+		}
+		/* The LCDC DMA pipeline treats the upper byte as alpha.
+		 * XRGB8888 sources carry 0x00 there, which the panel renders
+		 * as fully transparent. Force opaque alpha. */
+		dst[i] = src[sy * W + sx] | 0xff000000;
+	}
+	dma_wmb();
+	return 0;
 }
 
 static ssize_t r2drm_sysfs_set_pio_fill(struct device *dev,
@@ -1459,6 +1561,28 @@ static ssize_t r2drm_sysfs_set_pio_rotation(struct device *dev,
 		return -EINVAL;
 	priv->disp.pio_rotation = val;
 	return count;
+}
+
+static ssize_t r2drm_sysfs_set_dma_lpcdr(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+	unsigned long val;
+	int err;
+
+	err = kstrtoul(buf, 0, &val);
+	if (err)
+		return err;
+	priv->disp.dma_lpcdr = val;
+	return count;
+}
+
+static ssize_t r2drm_sysfs_show_dma_lpcdr(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%08x\n", priv->disp.dma_lpcdr);
 }
 
 static ssize_t r2drm_sysfs_show_pio_rotation(struct device *dev,
@@ -1544,6 +1668,8 @@ static struct device_attribute r2drm_device_attrs_real[] = {
 		r2drm_sysfs_show_tx_mode, r2drm_sysfs_set_tx_mode),
 	__ATTR(pio_rotation, S_IRUGO | S_IWUSR,
 		r2drm_sysfs_show_pio_rotation, r2drm_sysfs_set_pio_rotation),
+	__ATTR(dma_lpcdr, S_IRUGO | S_IWUSR,
+		r2drm_sysfs_show_dma_lpcdr, r2drm_sysfs_set_dma_lpcdr),
 };
 
 static struct attribute *r2drm_device_attrs[] = {
@@ -1552,6 +1678,7 @@ static struct attribute *r2drm_device_attrs[] = {
 	&r2drm_device_attrs_real[2].attr,
 	&r2drm_device_attrs_real[3].attr,
 	&r2drm_device_attrs_real[4].attr,
+	&r2drm_device_attrs_real[5].attr,
 	NULL,
 };
 
@@ -1814,22 +1941,22 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 		dst = priv->frame_dma;
 
 		if (priv->disp.preserve_uboot) {
-			/* The fbdev helper commits once during probe. Leave the
-			 * U-Boot image untouched by that commit so the panel can
-			 * be used as a known-good PIO baseline. Ownership is
-			 * taken on the next (explicit) update. */
 			if (!rt_data->preserve_switched) {
 				rt_data->preserve_switched = true;
-				x1000_slcdc_debug(priv->dev,
-						  "first frame skipped, logo kept\n");
+				dev_info(priv->dev, "first frame skipped, logo kept\n");
 				r2drm_process_crtc_vblank_event(crtc);
 				return;
 			}
-			r2drm_update_hwdesc_fb_phys(priv, dst);
-			if (priv->disp.use_pio)
+			if (priv->disp.use_pio) {
+				r2drm_update_hwdesc_fb_phys(priv, dst);
 				r2drm_pio_frame(priv);
-			else
-				r2drm_run_transaction(priv);
+			} else {
+				if (!r2drm_prepare_dma_source(priv)) {
+					r2drm_update_hwdesc_fb_phys(priv,
+							    priv->dma_src_dma);
+					r2drm_run_transaction(priv);
+				}
+			}
 			/* Completion is published only after the transfer has
 			 * drained; this is host-transfer completion, not a
 			 * measured panel scanout boundary. */
@@ -2065,6 +2192,8 @@ static int r2drm_bind(struct device *dev)
 		return PTR_ERR(base);
 	}
 
+	priv->base = base;
+
 	regmap_config = r2drm_regmap_config;
 	regmap_config.max_register = res->end - res->start;
 	priv->map = devm_regmap_init_mmio(dev, base, &regmap_config);
@@ -2103,8 +2232,14 @@ static int r2drm_bind(struct device *dev)
 		dev_err(dev, "Failed to allocate coherent frame buffer\n");
 		return -ENOMEM;
 	}
-	dev_info(dev, "coherent frame 0x%08x (%zu bytes), descriptors 0x%08x\n",
-		 (u32)priv->frame_dma, priv->frame_size,
+	priv->dma_src_cpu = dmam_alloc_coherent(dev, priv->frame_size,
+						&priv->dma_src_dma, GFP_KERNEL);
+	if (!priv->dma_src_cpu) {
+		dev_err(dev, "Failed to allocate DMA source buffer\n");
+		return -ENOMEM;
+	}
+	dev_info(dev, "coherent frame 0x%08x dma-src 0x%08x (%zu bytes), descriptors 0x%08x\n",
+		 (u32)priv->frame_dma, (u32)priv->dma_src_dma, priv->frame_size,
 		 (u32)priv->dma_hwdescs_phys);
 
 	r2drm_configure_hwdesc(priv);
