@@ -154,6 +154,14 @@ struct ingenic_slcd_runtime_data {
 	u32 pitch;
 	struct timer_list idle_timer;
 	struct drm_rect old_rect;
+
+	u32 stat_frames;
+	u32 stat_prepare_us;
+	u32 stat_tx_us;
+	u32 stat_total_us;
+	u32 stat_last_prepare_us;
+	u32 stat_last_tx_us;
+	u32 stat_last_total_us;
 };
 
 struct ingenic_slcd_display {
@@ -1657,6 +1665,30 @@ static ssize_t r2drm_sysfs_show_gpio(struct device *dev,
 		disp->gpio_rd ? gpiod_get_value(disp->gpio_rd) : -1);
 }
 
+static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
+	u32 n = rt->stat_frames ? rt->stat_frames : 1;
+
+	return sprintf(buf,
+		"frames=%u\n"
+		"last_prepare_us=%u\n"
+		"last_tx_us=%u\n"
+		"last_total_us=%u\n"
+		"avg_prepare_us=%u\n"
+		"avg_tx_us=%u\n"
+		"avg_total_us=%u\n",
+		rt->stat_frames,
+		rt->stat_last_prepare_us,
+		rt->stat_last_tx_us,
+		rt->stat_last_total_us,
+		rt->stat_prepare_us / n,
+		rt->stat_tx_us / n,
+		rt->stat_total_us / n);
+}
+
 static struct device_attribute r2drm_device_attrs_real[] = {
 	__ATTR(rotation_default, S_IRUGO | S_IWUSR,
 		r2drm_sysfs_show_rotation_default,
@@ -1670,6 +1702,8 @@ static struct device_attribute r2drm_device_attrs_real[] = {
 		r2drm_sysfs_show_pio_rotation, r2drm_sysfs_set_pio_rotation),
 	__ATTR(dma_lpcdr, S_IRUGO | S_IWUSR,
 		r2drm_sysfs_show_dma_lpcdr, r2drm_sysfs_set_dma_lpcdr),
+	__ATTR(tx_stats, S_IRUGO,
+		r2drm_sysfs_show_tx_stats, NULL),
 };
 
 static struct attribute *r2drm_device_attrs[] = {
@@ -1679,6 +1713,7 @@ static struct attribute *r2drm_device_attrs[] = {
 	&r2drm_device_attrs_real[3].attr,
 	&r2drm_device_attrs_real[4].attr,
 	&r2drm_device_attrs_real[5].attr,
+	&r2drm_device_attrs_real[6].attr,
 	NULL,
 };
 
@@ -1949,17 +1984,28 @@ static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 		return -EOPNOTSUPP;
 	}
 
+	dma_sync_single_for_cpu(priv->dev, priv->dma_src_dma,
+				priv->frame_size, DMA_TO_DEVICE);
+
 	src = data[0].vaddr;
 	pitch_px = fb->pitches[0] / 4;
-	for (oy = 0; oy < W; oy++) {
-		unsigned sx = W - 1 - oy;
+	/* Traverse the source row-major so reads are contiguous/cached; the
+	 * 270-degree mapping turns each source row into one destination
+	 * column (uncached writes, which are order-insensitive). */
+	for (oy = 0; oy < H; oy++) {
+		const u32 *row = src + (size_t)oy * pitch_px;
+		unsigned dx = oy;
 
-		for (ox = 0; ox < H; ox++)
-			dst[oy * H + ox] =
-				src[(size_t)ox * pitch_px + sx] | 0xff000000;
+		for (ox = 0; ox < W; ox++) {
+			unsigned dy = W - 1 - ox;
+
+			dst[(size_t)dy * H + dx] = row[ox] | 0xff000000;
+		}
 	}
 
 	drm_gem_fb_vunmap(fb, map);
+	dma_sync_single_for_device(priv->dev, priv->dma_src_dma,
+				   priv->frame_size, DMA_TO_DEVICE);
 	dma_wmb();
 	return 0;
 }
@@ -1985,12 +2031,15 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 		 * native-order opaque DMA buffer, skipping the intermediate
 		 * coherent landscape copy. */
 		if (priv->disp.preserve_uboot && !priv->disp.use_pio) {
+			u64 t0, t1, t2, t3;
+
 			if (!rt_data->preserve_switched) {
 				rt_data->preserve_switched = true;
 				dev_info(priv->dev, "first frame skipped, logo kept\n");
 				r2drm_process_crtc_vblank_event(crtc);
 				return;
 			}
+			t0 = ktime_get_ns();
 			if (r2drm_prepare_dma_from_fb(priv, fb)) {
 				if (r2drm_copy_framebuffer(priv, fb)) {
 					dev_err_once(priv->dev,
@@ -2000,9 +2049,20 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 				if (r2drm_prepare_dma_source(priv))
 					return;
 			}
+			t1 = ktime_get_ns();
 			r2drm_update_hwdesc_fb_phys(priv, priv->dma_src_dma);
 			r2drm_run_transaction(priv);
+			t2 = ktime_get_ns();
 			r2drm_process_crtc_vblank_event(crtc);
+			t3 = ktime_get_ns();
+
+			rt_data->stat_frames++;
+			rt_data->stat_prepare_us += (u32)(t1 - t0) / 1000;
+			rt_data->stat_tx_us += (u32)(t2 - t1) / 1000;
+			rt_data->stat_total_us += (u32)(t3 - t0) / 1000;
+			rt_data->stat_last_prepare_us = (u32)(t1 - t0) / 1000;
+			rt_data->stat_last_tx_us = (u32)(t2 - t1) / 1000;
+			rt_data->stat_last_total_us = (u32)(t3 - t0) / 1000;
 			return;
 		}
 
@@ -2166,6 +2226,17 @@ static int r2drm_init_modeset(struct ingenic_slcd_drm *priv)
 	return 0;
 }
 
+static void r2drm_release_dma_src(void *data)
+{
+	struct ingenic_slcd_drm *priv = data;
+
+	if (priv->dma_src_dma)
+		dma_unmap_single(priv->dev, priv->dma_src_dma,
+				 priv->frame_size, DMA_TO_DEVICE);
+	if (priv->dma_src_cpu)
+		free_pages_exact(priv->dma_src_cpu, priv->frame_size);
+}
+
 static int r2drm_bind(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
@@ -2304,13 +2375,26 @@ static int r2drm_bind(struct device *dev)
 		dev_err(dev, "Failed to allocate coherent frame buffer\n");
 		return -ENOMEM;
 	}
-	priv->dma_src_cpu = dmam_alloc_coherent(dev, priv->frame_size,
-						&priv->dma_src_dma, GFP_KERNEL);
+	/* Cached, physically contiguous source buffer with streaming DMA
+	 * mapping.  Coherent allocations are uncached on this MIPS port and
+	 * the per-pixel uncached writes dominated frame preparation. */
+	priv->dma_src_cpu = alloc_pages_exact(priv->frame_size, GFP_KERNEL);
 	if (!priv->dma_src_cpu) {
-		dev_err(dev, "Failed to allocate DMA source buffer\n");
+		dev_err(dev, "Failed to allocate cached DMA source\n");
 		return -ENOMEM;
 	}
-	dev_info(dev, "coherent frame 0x%08x dma-src 0x%08x (%zu bytes), descriptors 0x%08x\n",
+	priv->dma_src_dma = dma_map_single(dev, priv->dma_src_cpu,
+					   priv->frame_size, DMA_TO_DEVICE);
+	if (dma_mapping_error(dev, priv->dma_src_dma)) {
+		dev_err(dev, "Failed to map DMA source\n");
+		free_pages_exact(priv->dma_src_cpu, priv->frame_size);
+		priv->dma_src_cpu = NULL;
+		return -ENOMEM;
+	}
+	ret = devm_add_action_or_reset(dev, r2drm_release_dma_src, priv);
+	if (ret)
+		return ret;
+	dev_info(dev, "frame 0x%08x dma-src 0x%08x (%zu bytes, cached), descriptors 0x%08x\n",
 		 (u32)priv->frame_dma, (u32)priv->dma_src_dma, priv->frame_size,
 		 (u32)priv->dma_hwdescs_phys);
 
