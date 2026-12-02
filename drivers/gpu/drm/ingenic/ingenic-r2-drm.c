@@ -1918,6 +1918,52 @@ r2drm_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 	x1000_slcdc_debug(priv->dev, "display disabled\n");
 }
 
+/* One-pass GEM -> native-order opaque DMA source (270-degree mapping). */
+static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
+				     struct drm_framebuffer *fb)
+{
+	struct iosys_map map[DRM_FORMAT_MAX_PLANES];
+	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
+	const u32 *src;
+	u32 *dst = priv->dma_src_cpu;
+	unsigned W = priv->disp.width, H = priv->disp.height;
+	unsigned pitch_px, ox, oy;
+	int ret;
+
+	if (!dst)
+		return -ENOMEM;
+	if ((priv->disp.pio_rotation % 360) != 270)
+		return -EOPNOTSUPP;
+	if (fb->format->format != DRM_FORMAT_XRGB8888)
+		return -EOPNOTSUPP;
+	if (fb->width != W || fb->height != H)
+		return -EINVAL;
+	if (fb->pitches[0] < W * 4)
+		return -EINVAL;
+
+	ret = drm_gem_fb_vmap(fb, map, data);
+	if (ret)
+		return ret;
+	if (iosys_map_is_null(&data[0]) || data[0].is_iomem) {
+		drm_gem_fb_vunmap(fb, map);
+		return -EOPNOTSUPP;
+	}
+
+	src = data[0].vaddr;
+	pitch_px = fb->pitches[0] / 4;
+	for (oy = 0; oy < W; oy++) {
+		unsigned sx = W - 1 - oy;
+
+		for (ox = 0; ox < H; ox++)
+			dst[oy * H + ox] =
+				src[(size_t)ox * pitch_px + sx] | 0xff000000;
+	}
+
+	drm_gem_fb_vunmap(fb, map);
+	dma_wmb();
+	return 0;
+}
+
 static void
 r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 				     struct drm_plane_state *old_plane_state)
@@ -1934,6 +1980,32 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 
 	if (fb) {
 		crtc_state = plane_state->crtc->state;
+
+		/* Preserve+DMA: prepare directly from the GEM mapping into the
+		 * native-order opaque DMA buffer, skipping the intermediate
+		 * coherent landscape copy. */
+		if (priv->disp.preserve_uboot && !priv->disp.use_pio) {
+			if (!rt_data->preserve_switched) {
+				rt_data->preserve_switched = true;
+				dev_info(priv->dev, "first frame skipped, logo kept\n");
+				r2drm_process_crtc_vblank_event(crtc);
+				return;
+			}
+			if (r2drm_prepare_dma_from_fb(priv, fb)) {
+				if (r2drm_copy_framebuffer(priv, fb)) {
+					dev_err_once(priv->dev,
+						     "framebuffer copy failed\n");
+					return;
+				}
+				if (r2drm_prepare_dma_source(priv))
+					return;
+			}
+			r2drm_update_hwdesc_fb_phys(priv, priv->dma_src_dma);
+			r2drm_run_transaction(priv);
+			r2drm_process_crtc_vblank_event(crtc);
+			return;
+		}
+
 		if (r2drm_copy_framebuffer(priv, fb)) {
 			dev_err_once(priv->dev, "framebuffer copy failed\n");
 			return;
