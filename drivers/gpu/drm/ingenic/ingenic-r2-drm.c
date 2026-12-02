@@ -119,6 +119,9 @@
 #define SIMPLEDRM_MODE(hd, vd)	\
 	DRM_SIMPLE_MODE(hd, vd, RES_MM(hd), RES_MM(vd))
 
+/* Tile edge (in pixels) for the cache-blocked 270-degree transpose. */
+#define R2DRM_TRANSPOSE_TILE	16
+
 struct ingenic_dma_hwdesc {
 	u32 next;
 	u32 addr;
@@ -162,6 +165,9 @@ struct ingenic_slcd_runtime_data {
 	u32 stat_last_prepare_us;
 	u32 stat_last_tx_us;
 	u32 stat_last_total_us;
+	u32 stat_prep_vmap_us;
+	u32 stat_prep_loop_us;
+	u32 stat_prep_sync_us;
 };
 
 struct ingenic_slcd_display {
@@ -499,7 +505,7 @@ static inline void r2drm_set_dma_mode(struct ingenic_slcd_drm *priv)
 
 static u32 r2drm_property_value(struct device *dev, const char *propname);
 
-DEFINE_DRM_GEM_DMA_FOPS(r2drm_fops);
+DEFINE_DRM_GEM_FOPS(r2drm_fops);
 
 static const struct drm_driver r2drm_driver_data = {
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
@@ -510,7 +516,7 @@ static const struct drm_driver r2drm_driver_data = {
 	.minor			= 1,
 	.patchlevel		= 0,
 	.fops			= &r2drm_fops,
-	DRM_GEM_DMA_DRIVER_OPS,
+	DRM_GEM_SHMEM_DRIVER_OPS,
 };
 
 static void __maybe_unused r2drm_release_rmem(void *d)
@@ -1679,14 +1685,20 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		"last_total_us=%u\n"
 		"avg_prepare_us=%u\n"
 		"avg_tx_us=%u\n"
-		"avg_total_us=%u\n",
+		"avg_total_us=%u\n"
+		"prep_vmap_us=%u\n"
+		"prep_loop_us=%u\n"
+		"prep_sync_us=%u\n",
 		rt->stat_frames,
 		rt->stat_last_prepare_us,
 		rt->stat_last_tx_us,
 		rt->stat_last_total_us,
 		rt->stat_prepare_us / n,
 		rt->stat_tx_us / n,
-		rt->stat_total_us / n);
+		rt->stat_total_us / n,
+		rt->stat_prep_vmap_us,
+		rt->stat_prep_loop_us,
+		rt->stat_prep_sync_us);
 }
 
 static struct device_attribute r2drm_device_attrs_real[] = {
@@ -1963,6 +1975,7 @@ static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 	u32 *dst = priv->dma_src_cpu;
 	unsigned W = priv->disp.width, H = priv->disp.height;
 	unsigned pitch_px, ox, oy;
+	u64 t0, t1, t2, t3;
 	int ret;
 
 	if (!dst)
@@ -1976,37 +1989,58 @@ static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 	if (fb->pitches[0] < W * 4)
 		return -EINVAL;
 
+	t0 = ktime_get_ns();
 	ret = drm_gem_fb_vmap(fb, map, data);
 	if (ret)
 		return ret;
+	t1 = ktime_get_ns();
 	if (iosys_map_is_null(&data[0]) || data[0].is_iomem) {
 		drm_gem_fb_vunmap(fb, map);
 		return -EOPNOTSUPP;
 	}
 
-	dma_sync_single_for_cpu(priv->dev, priv->dma_src_dma,
-				priv->frame_size, DMA_TO_DEVICE);
-
 	src = data[0].vaddr;
 	pitch_px = fb->pitches[0] / 4;
-	/* Traverse the source row-major so reads are contiguous/cached; the
-	 * 270-degree mapping turns each source row into one destination
-	 * column (uncached writes, which are order-insensitive). */
-	for (oy = 0; oy < H; oy++) {
-		const u32 *row = src + (size_t)oy * pitch_px;
-		unsigned dx = oy;
+	/* Cache-blocked 270-degree transpose.  The whole destination is
+	 * overwritten, so stage each tile through an on-chip buffer: source
+	 * reads and destination writes then both stay contiguous in DRAM,
+	 * and only the 1 KiB tile itself is traversed with a stride. */
+	for (unsigned ox0 = 0; ox0 < W; ox0 += R2DRM_TRANSPOSE_TILE) {
+		unsigned ox1 = min(ox0 + R2DRM_TRANSPOSE_TILE, W);
 
-		for (ox = 0; ox < W; ox++) {
-			unsigned dy = W - 1 - ox;
+		for (unsigned oy0 = 0; oy0 < H; oy0 += R2DRM_TRANSPOSE_TILE) {
+			unsigned oy1 = min(oy0 + R2DRM_TRANSPOSE_TILE, H);
+			u32 tile[R2DRM_TRANSPOSE_TILE][R2DRM_TRANSPOSE_TILE];
 
-			dst[(size_t)dy * H + dx] = row[ox] | 0xff000000;
+			for (oy = oy0; oy < oy1; oy++) {
+				const u32 *row = src + (size_t)oy * pitch_px + ox0;
+				u32 *t = tile[oy - oy0];
+
+				for (ox = 0; ox < ox1 - ox0; ox++)
+					t[ox] = row[ox] | 0xff000000;
+			}
+
+			for (ox = ox0; ox < ox1; ox++) {
+				unsigned dy = W - 1 - ox;
+				u32 *d = dst + (size_t)dy * H + oy0;
+				unsigned tc = ox - ox0;
+
+				for (oy = 0; oy < oy1 - oy0; oy++)
+					d[oy] = tile[oy][tc];
+			}
 		}
 	}
 
+	t2 = ktime_get_ns();
 	drm_gem_fb_vunmap(fb, map);
 	dma_sync_single_for_device(priv->dev, priv->dma_src_dma,
 				   priv->frame_size, DMA_TO_DEVICE);
+	t3 = ktime_get_ns();
 	dma_wmb();
+
+	priv->rt_data.stat_prep_vmap_us = (u32)(t1 - t0) / 1000;
+	priv->rt_data.stat_prep_loop_us = (u32)(t2 - t1) / 1000;
+	priv->rt_data.stat_prep_sync_us = (u32)(t3 - t2) / 1000;
 	return 0;
 }
 

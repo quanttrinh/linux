@@ -48,6 +48,7 @@ config DRM_INGENIC_R2
 	depends on OF
 	select DRM_KMS_HELPER
 	select DRM_GEM_DMA_HELPER
+	select DRM_GEM_SHMEM_HELPER
 	help
 	  KMS driver for the X1000 SLCD controller with all board-specific
 	  register and descriptor values supplied through the device tree.
