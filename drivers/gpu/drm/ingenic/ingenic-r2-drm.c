@@ -195,6 +195,7 @@ struct ingenic_slcd_display {
 	bool dma_ready_active_high;
 	bool use_te_irq;
 	bool use_pio;
+	u16 pio_rotation;
 	u32 dma_ready_timeout_ms;
 	u32 dma_pre_delay_us;
 	bool clkply_active_rising;
@@ -1094,6 +1095,7 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 	disp->init_mcfg_new = r2drm_property_value(dev, "init-mcfg-new");
 	disp->init_mctrl = r2drm_property_value(dev, "init-mctrl");
 	disp->use_pio = r2drm_property_value(dev, "use-pio");
+	disp->pio_rotation = r2drm_property_value(dev, "pio-rotation");
 
 	disp->hw_mcfg = r2drm_property_value(dev, "hw-mcfg");
 	disp->hw_mctrl = r2drm_property_value(dev, "hw-mctrl");
@@ -1385,8 +1387,40 @@ static int r2drm_pio_frame(struct ingenic_slcd_drm *priv)
 	r2drm_pio_set_window(priv);
 
 	r2drm_pio_write_command(priv, 0x2c2c);
-	for (i = 0; i < n; i++)
-		r2drm_pio_write_data32(priv, src[i] & 0x00ffffff);
+	{
+		unsigned W = priv->disp.width;
+		unsigned H = priv->disp.height;
+		unsigned rot = priv->disp.pio_rotation % 360;
+		unsigned ow = (rot == 90 || rot == 270) ? H : W;
+		unsigned oh = (rot == 90 || rot == 270) ? W : H;
+
+		for (i = 0; i < ow * oh; i++) {
+			unsigned ox = i % ow, oy = i / ow;
+			unsigned sx, sy;
+			u32 p;
+
+			switch (rot) {
+			case 90:
+				sx = oy;
+				sy = H - 1 - ox;
+				break;
+			case 180:
+				sx = W - 1 - ox;
+				sy = H - 1 - oy;
+				break;
+			case 270:
+				sx = W - 1 - oy;
+				sy = ox;
+				break;
+			default:
+				sx = ox;
+				sy = oy;
+				break;
+			}
+			p = src[sy * W + sx];
+			r2drm_pio_write_data32(priv, p & 0x00ffffff);
+		}
+	}
 	ret = r2drm_poll_busy_timeout(priv);
 
 	mutex_unlock(&priv->tx_lock);
@@ -1409,6 +1443,30 @@ static ssize_t r2drm_sysfs_set_pio_fill(struct device *dev,
 		return err;
 
 	return count;
+}
+
+static ssize_t r2drm_sysfs_set_pio_rotation(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+	unsigned long val;
+	int err;
+
+	err = kstrtoul(buf, 0, &val);
+	if (err)
+		return err;
+	if (val % 90 || val >= 360)
+		return -EINVAL;
+	priv->disp.pio_rotation = val;
+	return count;
+}
+
+static ssize_t r2drm_sysfs_show_pio_rotation(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%u\n", priv->disp.pio_rotation);
 }
 
 static ssize_t r2drm_sysfs_set_tx_mode(struct device *dev,
@@ -1484,6 +1542,8 @@ static struct device_attribute r2drm_device_attrs_real[] = {
 	__ATTR(pio_fill, S_IWUSR, NULL, r2drm_sysfs_set_pio_fill),
 	__ATTR(tx_mode, S_IRUGO | S_IWUSR,
 		r2drm_sysfs_show_tx_mode, r2drm_sysfs_set_tx_mode),
+	__ATTR(pio_rotation, S_IRUGO | S_IWUSR,
+		r2drm_sysfs_show_pio_rotation, r2drm_sysfs_set_pio_rotation),
 };
 
 static struct attribute *r2drm_device_attrs[] = {
@@ -1491,6 +1551,7 @@ static struct attribute *r2drm_device_attrs[] = {
 	&r2drm_device_attrs_real[1].attr,
 	&r2drm_device_attrs_real[2].attr,
 	&r2drm_device_attrs_real[3].attr,
+	&r2drm_device_attrs_real[4].attr,
 	NULL,
 };
 
@@ -1744,8 +1805,6 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 	dma_addr_t dst;
 	int rotation;
 
-	r2drm_process_crtc_vblank_event(crtc);
-
 	if (fb) {
 		crtc_state = plane_state->crtc->state;
 		if (r2drm_copy_framebuffer(priv, fb)) {
@@ -1763,6 +1822,7 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 				rt_data->preserve_switched = true;
 				x1000_slcdc_debug(priv->dev,
 						  "first frame skipped, logo kept\n");
+				r2drm_process_crtc_vblank_event(crtc);
 				return;
 			}
 			r2drm_update_hwdesc_fb_phys(priv, dst);
@@ -1770,6 +1830,10 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 				r2drm_pio_frame(priv);
 			else
 				r2drm_run_transaction(priv);
+			/* Completion is published only after the transfer has
+			 * drained; this is host-transfer completion, not a
+			 * measured panel scanout boundary. */
+			r2drm_process_crtc_vblank_event(crtc);
 			x1000_slcdc_debug(priv->dev, "frame sent to 0x%08x\n", dst);
 			return;
 		}
@@ -1793,6 +1857,7 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 	}
 
 	r2drm_run_transaction(priv);
+	r2drm_process_crtc_vblank_event(crtc);
 
 	mod_timer(&rt_data->idle_timer, jiffies + msecs_to_jiffies(100));
 }

@@ -534,6 +534,7 @@
 	preserve-uboot = <1>;
 	/* PIO is the proven transport on this bridge; DMA remains opt-in. */
 	use-pio = <1>;
+	pio-rotation = <270>;
 	fmt-conv = <1>;
 	hw-mcfg = <0x00001400>;
 	hw-mctrl = <0x00000115>;
