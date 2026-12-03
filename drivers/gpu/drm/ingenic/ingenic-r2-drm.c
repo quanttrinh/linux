@@ -122,6 +122,10 @@
 /* Tile edge (in pixels) for the cache-blocked 270-degree transpose. */
 #define R2DRM_TRANSPOSE_TILE	16
 
+/* Number of framebuffer GEM mappings kept alive between commits.  Keeping
+ * the shmem vmap resident avoids a vmap/vunmap pair (~2 ms) per frame. */
+#define R2DRM_FB_CACHE_MAX	4
+
 struct ingenic_dma_hwdesc {
 	u32 next;
 	u32 addr;
@@ -168,6 +172,7 @@ struct ingenic_slcd_runtime_data {
 	u32 stat_prep_vmap_us;
 	u32 stat_prep_loop_us;
 	u32 stat_prep_sync_us;
+	bool dma_src_valid;
 };
 
 struct ingenic_slcd_display {
@@ -244,6 +249,13 @@ struct ingenic_slcd_display {
 	struct gpio_desc *gpio_reset, *gpio_rd;
 };
 
+struct r2drm_fb_map {
+	struct drm_framebuffer *fb;
+	struct iosys_map map[DRM_FORMAT_MAX_PLANES];
+	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
+	u64 stamp;
+};
+
 struct ingenic_slcd_drm {
 	// Driver internals
 	struct ingenic_slcd_runtime_data rt_data;
@@ -278,6 +290,11 @@ struct ingenic_slcd_drm {
 	void *dma_src_cpu;
 	dma_addr_t dma_src_dma;
 	struct mutex tx_lock;
+
+	/* Persistent GEM mappings, keyed by framebuffer. */
+	struct r2drm_fb_map fb_cache[R2DRM_FB_CACHE_MAX];
+	u64 fb_cache_stamp;
+	struct mutex fb_cache_lock;
 
 	struct delayed_work hotplug_work;
 };
@@ -1921,6 +1938,7 @@ r2drm_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 	int rotation;
 
 	timer_setup(&rt_data->idle_timer, r2drm_idle_timer_callback, 0);
+	rt_data->dma_src_valid = false;
 
 	if (!priv->disp.preserve_uboot) {
 		r2drm_dma_pause(priv);
@@ -1947,6 +1965,7 @@ r2drm_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 	struct drm_pending_vblank_event *vb_event = crtc_state->event;
 
 	del_timer(&priv->rt_data.idle_timer);
+	priv->rt_data.dma_src_valid = false;
 
 	drm_crtc_vblank_off(crtc);
 
@@ -1966,50 +1985,88 @@ r2drm_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 }
 
 /* One-pass GEM -> native-order opaque DMA source (270-degree mapping). */
-static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
-				     struct drm_framebuffer *fb)
+static void r2drm_fb_cache_release(struct ingenic_slcd_drm *priv)
 {
-	struct iosys_map map[DRM_FORMAT_MAX_PLANES];
-	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
-	const u32 *src;
-	u32 *dst = priv->dma_src_cpu;
-	unsigned W = priv->disp.width, H = priv->disp.height;
-	unsigned pitch_px, ox, oy;
-	u64 t0, t1, t2, t3;
-	int ret;
+	int i;
 
-	if (!dst)
-		return -ENOMEM;
-	if ((priv->disp.pio_rotation % 360) != 270)
-		return -EOPNOTSUPP;
-	if (fb->format->format != DRM_FORMAT_XRGB8888)
-		return -EOPNOTSUPP;
-	if (fb->width != W || fb->height != H)
-		return -EINVAL;
-	if (fb->pitches[0] < W * 4)
-		return -EINVAL;
+	for (i = 0; i < R2DRM_FB_CACHE_MAX; i++) {
+		struct r2drm_fb_map *slot = &priv->fb_cache[i];
 
-	t0 = ktime_get_ns();
-	ret = drm_gem_fb_vmap(fb, map, data);
-	if (ret)
-		return ret;
-	t1 = ktime_get_ns();
-	if (iosys_map_is_null(&data[0]) || data[0].is_iomem) {
-		drm_gem_fb_vunmap(fb, map);
-		return -EOPNOTSUPP;
+		if (!slot->fb)
+			continue;
+		drm_gem_fb_vunmap(slot->fb, slot->map);
+		drm_framebuffer_put(slot->fb);
+		memset(slot, 0, sizeof(*slot));
+	}
+}
+
+static void r2drm_release_fb_cache(void *data)
+{
+	struct ingenic_slcd_drm *priv = data;
+
+	mutex_lock(&priv->fb_cache_lock);
+	r2drm_fb_cache_release(priv);
+	mutex_unlock(&priv->fb_cache_lock);
+}
+
+/* Return a persistent mapping for @fb, creating or evicting as needed.
+ * Caller must hold fb_cache_lock. */
+static int r2drm_fb_cache_get(struct ingenic_slcd_drm *priv,
+			      struct drm_framebuffer *fb,
+			      struct r2drm_fb_map **out)
+{
+	struct r2drm_fb_map *slot = NULL;
+	int i, ret;
+
+	for (i = 0; i < R2DRM_FB_CACHE_MAX; i++) {
+		if (priv->fb_cache[i].fb == fb) {
+			priv->fb_cache[i].stamp = ++priv->fb_cache_stamp;
+			*out = &priv->fb_cache[i];
+			return 0;
+		}
 	}
 
-	src = data[0].vaddr;
-	pitch_px = fb->pitches[0] / 4;
-	/* Cache-blocked 270-degree transpose.  The whole destination is
-	 * overwritten, so stage each tile through an on-chip buffer: source
-	 * reads and destination writes then both stay contiguous in DRAM,
-	 * and only the 1 KiB tile itself is traversed with a stride. */
-	for (unsigned ox0 = 0; ox0 < W; ox0 += R2DRM_TRANSPOSE_TILE) {
-		unsigned ox1 = min(ox0 + R2DRM_TRANSPOSE_TILE, W);
+	for (i = 0; i < R2DRM_FB_CACHE_MAX; i++) {
+		if (!priv->fb_cache[i].fb) {
+			slot = &priv->fb_cache[i];
+			break;
+		}
+		if (!slot || priv->fb_cache[i].stamp < slot->stamp)
+			slot = &priv->fb_cache[i];
+	}
 
-		for (unsigned oy0 = 0; oy0 < H; oy0 += R2DRM_TRANSPOSE_TILE) {
-			unsigned oy1 = min(oy0 + R2DRM_TRANSPOSE_TILE, H);
+	if (slot->fb) {
+		drm_gem_fb_vunmap(slot->fb, slot->map);
+		drm_framebuffer_put(slot->fb);
+		memset(slot, 0, sizeof(*slot));
+	}
+
+	drm_framebuffer_get(fb);
+	ret = drm_gem_fb_vmap(fb, slot->map, slot->data);
+	if (ret) {
+		drm_framebuffer_put(fb);
+		memset(slot, 0, sizeof(*slot));
+		return ret;
+	}
+	slot->fb = fb;
+	slot->stamp = ++priv->fb_cache_stamp;
+	*out = slot;
+	return 0;
+}
+
+/* Cache-blocked 270-degree transpose of one framebuffer rectangle. */
+static void r2drm_transpose_rect(const u32 *src, unsigned pitch_px, u32 *dst,
+				 unsigned W, unsigned H,
+				 unsigned x1, unsigned y1,
+				 unsigned x2, unsigned y2)
+{
+	unsigned ox0, ox, oy, oy0;
+
+	for (ox0 = x1; ox0 < x2; ox0 += R2DRM_TRANSPOSE_TILE) {
+		unsigned ox1 = min(ox0 + R2DRM_TRANSPOSE_TILE, x2);
+
+		for (oy0 = y1; oy0 < y2; oy0 += R2DRM_TRANSPOSE_TILE) {
+			unsigned oy1 = min(oy0 + R2DRM_TRANSPOSE_TILE, y2);
 			u32 tile[R2DRM_TRANSPOSE_TILE][R2DRM_TRANSPOSE_TILE];
 
 			for (oy = oy0; oy < oy1; oy++) {
@@ -2030,9 +2087,64 @@ static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 			}
 		}
 	}
+}
 
+static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
+				     struct drm_framebuffer *fb,
+				     const struct drm_rect *damage)
+{
+	struct r2drm_fb_map *slot;
+	const u32 *src;
+	u32 *dst = priv->dma_src_cpu;
+	unsigned W = priv->disp.width, H = priv->disp.height;
+	unsigned pitch_px, x1, y1, x2, y2;
+	u64 t0, t1, t2, t3;
+	int ret;
+
+	if (!dst)
+		return -ENOMEM;
+	if ((priv->disp.pio_rotation % 360) != 270)
+		return -EOPNOTSUPP;
+	if (fb->format->format != DRM_FORMAT_XRGB8888)
+		return -EOPNOTSUPP;
+	if (fb->width != W || fb->height != H)
+		return -EINVAL;
+	if (fb->pitches[0] < W * 4)
+		return -EINVAL;
+
+	t0 = ktime_get_ns();
+	mutex_lock(&priv->fb_cache_lock);
+	ret = r2drm_fb_cache_get(priv, fb, &slot);
+	if (ret) {
+		mutex_unlock(&priv->fb_cache_lock);
+		return ret;
+	}
+	t1 = ktime_get_ns();
+	if (iosys_map_is_null(&slot->data[0]) || slot->data[0].is_iomem) {
+		mutex_unlock(&priv->fb_cache_lock);
+		return -EOPNOTSUPP;
+	}
+
+	if (damage) {
+		x1 = clamp_t(unsigned, damage->x1, 0, W);
+		y1 = clamp_t(unsigned, damage->y1, 0, H);
+		x2 = clamp_t(unsigned, damage->x2, 0, W);
+		y2 = clamp_t(unsigned, damage->y2, 0, H);
+	} else {
+		x1 = 0;
+		y1 = 0;
+		x2 = W;
+		y2 = H;
+	}
+
+	if (x2 > x1 && y2 > y1) {
+		src = slot->data[0].vaddr;
+		pitch_px = fb->pitches[0] / 4;
+		r2drm_transpose_rect(src, pitch_px, dst, W, H, x1, y1, x2, y2);
+	}
 	t2 = ktime_get_ns();
-	drm_gem_fb_vunmap(fb, map);
+	mutex_unlock(&priv->fb_cache_lock);
+
 	dma_sync_single_for_device(priv->dev, priv->dma_src_dma,
 				   priv->frame_size, DMA_TO_DEVICE);
 	t3 = ktime_get_ns();
@@ -2065,6 +2177,8 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 		 * native-order opaque DMA buffer, skipping the intermediate
 		 * coherent landscape copy. */
 		if (priv->disp.preserve_uboot && !priv->disp.use_pio) {
+			struct drm_rect damage;
+			const struct drm_rect *dmg;
 			u64 t0, t1, t2, t3;
 
 			if (!rt_data->preserve_switched) {
@@ -2073,8 +2187,24 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 				r2drm_process_crtc_vblank_event(crtc);
 				return;
 			}
+
+			/* Damage clips are in framebuffer coordinates.  When the
+			 * client supplies none (or changes the fb), the helper
+			 * yields the full plane, so legacy flips still work. */
+			if (!rt_data->dma_src_valid) {
+				dmg = NULL;
+			} else if (drm_atomic_helper_damage_merged(old_plane_state,
+								  plane_state,
+								  &damage)) {
+				dmg = &damage;
+			} else {
+				damage = (struct drm_rect){ .x1 = 0, .y1 = 0,
+							    .x2 = 0, .y2 = 0 };
+				dmg = &damage;
+			}
+
 			t0 = ktime_get_ns();
-			if (r2drm_prepare_dma_from_fb(priv, fb)) {
+			if (r2drm_prepare_dma_from_fb(priv, fb, dmg)) {
 				if (r2drm_copy_framebuffer(priv, fb)) {
 					dev_err_once(priv->dev,
 						     "framebuffer copy failed\n");
@@ -2083,6 +2213,7 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 				if (r2drm_prepare_dma_source(priv))
 					return;
 			}
+			rt_data->dma_src_valid = true;
 			t1 = ktime_get_ns();
 			r2drm_update_hwdesc_fb_phys(priv, priv->dma_src_dma);
 			r2drm_run_transaction(priv);
@@ -2249,6 +2380,8 @@ static int r2drm_init_modeset(struct ingenic_slcd_drm *priv)
 		return ret;
 	}
 
+	drm_plane_enable_fb_damage_clips(&pipe->plane);
+
 	ret = drm_vblank_init(drm, 1);
 	if (ret) {
 		dev_err(dev, "drm_vblank_init() failed: %d\n", ret);
@@ -2384,6 +2517,7 @@ static int r2drm_bind(struct device *dev)
 		return irq;
 
 	mutex_init(&priv->tx_lock);
+	mutex_init(&priv->fb_cache_lock);
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret) {
@@ -2426,6 +2560,9 @@ static int r2drm_bind(struct device *dev)
 		return -ENOMEM;
 	}
 	ret = devm_add_action_or_reset(dev, r2drm_release_dma_src, priv);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, r2drm_release_fb_cache, priv);
 	if (ret)
 		return ret;
 	dev_info(dev, "frame 0x%08x dma-src 0x%08x (%zu bytes, cached), descriptors 0x%08x\n",
