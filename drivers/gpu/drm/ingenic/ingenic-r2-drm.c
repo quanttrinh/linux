@@ -2,9 +2,12 @@
 //
 // HiBy R2 II board profile for the Ingenic X1000 SLCD core.
 
+#include <linux/module.h>
+#include <linux/of.h>
+
 #include "ingenic-slcd-drm.h"
 
-const struct ingenic_slcd_board ingenic_r2ii_board = {
+static const struct ingenic_slcd_board r2ii_board = {
 	.name = "hiby,r2ii",
 	.width = 480,
 	.height = 360,
@@ -41,3 +44,10 @@ const struct ingenic_slcd_board ingenic_r2ii_board = {
 	 * initialized panel and take over the framebuffer. */
 	.bootloader_init = true,
 };
+
+const struct of_device_id ingenic_slcd_of_match[] = {
+	{ .compatible = "hiby,r2ii", .data = &r2ii_board },
+	{ .compatible = "ingenic,x1000-slcd", .data = NULL },
+	{ /* sentinel */ },
+};
+MODULE_DEVICE_TABLE(of, ingenic_slcd_of_match);

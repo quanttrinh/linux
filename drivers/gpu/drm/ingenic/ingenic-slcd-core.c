@@ -2708,13 +2708,6 @@ static int __maybe_unused ingenic_slcd_resume(struct device *dev)
 
 static SIMPLE_DEV_PM_OPS(ingenic_slcd_pm_ops, ingenic_slcd_suspend, ingenic_slcd_resume);
 
-static const struct of_device_id ingenic_slcd_of_match[] = {
-	{ .compatible = "hiby,r2ii", .data = &ingenic_r2ii_board },
-	{ .compatible = "ingenic,x1000-slcd", .data = NULL },
-	{ /* sentinel */ },
-};
-MODULE_DEVICE_TABLE(of, ingenic_slcd_of_match);
-
 static struct platform_driver ingenic_slcd_driver = {
 	.driver = {
 		.name = "r2-drm",

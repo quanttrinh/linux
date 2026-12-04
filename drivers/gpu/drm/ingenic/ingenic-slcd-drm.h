@@ -8,6 +8,7 @@
 #define DRIVERS_GPU_DRM_INGENIC_X1000_SLCDC_DRM_H
 
 #include <linux/bitops.h>
+#include <linux/mod_devicetable.h>
 #include <linux/types.h>
 
 #define JZ_REG_LCD_CFG				0x00
@@ -165,6 +166,6 @@ struct ingenic_slcd_board {
 	bool bootloader_init;
 };
 
-extern const struct ingenic_slcd_board ingenic_r2ii_board;
+extern const struct of_device_id ingenic_slcd_of_match[];
 
 #endif /* DRIVERS_GPU_DRM_INGENIC_X1000_SLCDC_DRM_H */
