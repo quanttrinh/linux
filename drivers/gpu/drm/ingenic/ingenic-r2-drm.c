@@ -190,6 +190,10 @@ struct ingenic_slcd_runtime_data {
 	u32 stat_damage_area;
 	u32 stat_damage_mode;
 	u32 stat_noop;
+	u32 stat_cache_hits;
+	u32 stat_cache_misses;
+	u32 stat_cache_evict;
+	bool idle_gate;
 };
 
 struct ingenic_slcd_display {
@@ -882,6 +886,11 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 
 	mutex_lock(&priv->tx_lock);
 
+	/* Any register access requires the SLCD clock; clear a previous
+	 * automatic idle gate before touching the controller. */
+	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
+			   JZ_SLCD_MCTRL_GATE_MASK, 0);
+
 	r2drm_dma_trace(priv, "A-before");
 
 	/* 1. Freeze the inherited/previous transfer. */
@@ -973,6 +982,10 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	r2drm_dma_trace(priv, "E-done");
 	rt->dma_running = true;
 	rt->tx_owned = true;
+	if (rt->idle_gate)
+		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
+				   JZ_SLCD_MCTRL_GATE_MASK,
+				   JZ_SLCD_MCTRL_GATE_MASK);
 	mutex_unlock(&priv->tx_lock);
 	return 0;
 
@@ -1757,7 +1770,11 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		"damage_rects=%u\n"
 		"damage_area=%u\n"
 		"damage_mode=%u\n"
-		"noop=%u\n",
+		"noop=%u\n"
+		"idle_gate=%d\n"
+		"cache_hits=%u\n"
+		"cache_misses=%u\n"
+		"cache_evict=%u\n",
 		rt->stat_frames,
 		rt->stat_last_prepare_us,
 		rt->stat_last_tx_us,
@@ -1778,7 +1795,11 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		rt->stat_damage_rects,
 		rt->stat_damage_area,
 		rt->stat_damage_mode,
-		rt->stat_noop);
+		rt->stat_noop,
+		rt->idle_gate,
+		rt->stat_cache_hits,
+		rt->stat_cache_misses,
+		rt->stat_cache_evict);
 }
 
 static ssize_t r2drm_sysfs_show_completion_mode(struct device *dev,
@@ -1805,6 +1826,33 @@ static ssize_t r2drm_sysfs_set_completion_mode(struct device *dev,
 	return count;
 }
 
+static ssize_t r2drm_sysfs_show_idle_gate(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%d\n", priv->rt_data.idle_gate);
+}
+
+static ssize_t r2drm_sysfs_set_idle_gate(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+	unsigned long val;
+	int err;
+
+	err = kstrtoul(buf, 0, &val);
+	if (err)
+		return err;
+	if (val > 1)
+		return -EINVAL;
+	priv->rt_data.idle_gate = val;
+	if (!val)
+		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
+				   JZ_SLCD_MCTRL_GATE_MASK, 0);
+	return count;
+}
+
 static struct device_attribute r2drm_device_attrs_real[] = {
 	__ATTR(rotation_default, S_IRUGO | S_IWUSR,
 		r2drm_sysfs_show_rotation_default,
@@ -1823,6 +1871,8 @@ static struct device_attribute r2drm_device_attrs_real[] = {
 	__ATTR(completion_mode, S_IRUGO | S_IWUSR,
 		r2drm_sysfs_show_completion_mode,
 		r2drm_sysfs_set_completion_mode),
+	__ATTR(idle_gate, S_IRUGO | S_IWUSR,
+		r2drm_sysfs_show_idle_gate, r2drm_sysfs_set_idle_gate),
 };
 
 static struct attribute *r2drm_device_attrs[] = {
@@ -1834,6 +1884,7 @@ static struct attribute *r2drm_device_attrs[] = {
 	&r2drm_device_attrs_real[5].attr,
 	&r2drm_device_attrs_real[6].attr,
 	&r2drm_device_attrs_real[7].attr,
+	&r2drm_device_attrs_real[8].attr,
 	NULL,
 };
 
@@ -2029,6 +2080,8 @@ r2drm_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 	int rotation;
 
 	timer_setup(&rt_data->idle_timer, r2drm_idle_timer_callback, 0);
+	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
+			   JZ_SLCD_MCTRL_GATE_MASK, 0);
 	rt_data->dma_src_valid = false;
 	rt_data->panel_sync = false;
 
@@ -2057,6 +2110,8 @@ r2drm_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 	struct drm_pending_vblank_event *vb_event = crtc_state->event;
 
 	del_timer(&priv->rt_data.idle_timer);
+	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
+			   JZ_SLCD_MCTRL_GATE_MASK, 0);
 	priv->rt_data.dma_src_valid = false;
 	priv->rt_data.panel_sync = false;
 
@@ -2114,10 +2169,12 @@ static int r2drm_fb_cache_get(struct ingenic_slcd_drm *priv,
 	for (i = 0; i < R2DRM_FB_CACHE_MAX; i++) {
 		if (priv->fb_cache[i].fb == fb) {
 			priv->fb_cache[i].stamp = ++priv->fb_cache_stamp;
+			priv->rt_data.stat_cache_hits++;
 			*out = &priv->fb_cache[i];
 			return 0;
 		}
 	}
+	priv->rt_data.stat_cache_misses++;
 
 	for (i = 0; i < R2DRM_FB_CACHE_MAX; i++) {
 		if (!priv->fb_cache[i].fb) {
@@ -2129,6 +2186,7 @@ static int r2drm_fb_cache_get(struct ingenic_slcd_drm *priv,
 	}
 
 	if (slot->fb) {
+		priv->rt_data.stat_cache_evict++;
 		drm_gem_fb_vunmap(slot->fb, slot->map);
 		drm_framebuffer_put(slot->fb);
 		memset(slot, 0, sizeof(*slot));
@@ -2753,6 +2811,7 @@ static int r2drm_bind(struct device *dev)
 	mutex_init(&priv->tx_lock);
 	mutex_init(&priv->fb_cache_lock);
 	priv->rt_data.completion_mode = 1;
+	priv->rt_data.idle_gate = true;
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret) {
@@ -2866,6 +2925,11 @@ static void r2drm_unbind(struct device *dev)
 	struct ingenic_slcd_display *disp = &priv->disp;
 
 	cancel_delayed_work_sync(&priv->hotplug_work);
+
+	mutex_lock(&priv->fb_cache_lock);
+	r2drm_fb_cache_release(priv);
+	mutex_unlock(&priv->fb_cache_lock);
+
 	r2drm_controller_disable(priv);
 	drm_dev_unplug(&priv->drm);
 
