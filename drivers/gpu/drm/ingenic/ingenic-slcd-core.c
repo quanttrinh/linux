@@ -65,7 +65,7 @@
 
 #include "ingenic-slcd-regs.h"
 
-#include <dt-bindings/display/hiby,r2ii-display.h>
+#include <dt-bindings/display/ingenic-slcd.h>
 
 #include <linux/bitfield.h>
 #include <linux/component.h>
@@ -197,9 +197,9 @@ struct ingenic_slcd_runtime_data {
 
 
 enum ingenic_slcd_seq_op {
-	INGENIC_SLCD_SEQ_CMD16,
-	INGENIC_SLCD_SEQ_DATA16,
-	INGENIC_SLCD_SEQ_DELAY_MS,
+	INGENIC_SLCD_STEP_CMD16,
+	INGENIC_SLCD_STEP_DATA16,
+	INGENIC_SLCD_STEP_DELAY_MS,
 };
 
 struct ingenic_slcd_seq_step {
@@ -1056,7 +1056,7 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 
 	disp->write_cmd = 0x2c;
 	if (disp->write_sequence.count > 0 &&
-	    disp->write_sequence.steps[0].op == INGENIC_SLCD_SEQ_CMD16)
+	    disp->write_sequence.steps[0].op == INGENIC_SLCD_STEP_CMD16)
 		disp->write_cmd = disp->write_sequence.steps[0].value;
 
 	// Change FPS a little bit to prevent 180 and 270 get discarded by the arrogant drm internals
@@ -1131,19 +1131,19 @@ static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
 		u32 value = values[i + 1];
 
 		switch (type) {
-		case HIBY_R2II_SEQ_COMMAND16:
-		case HIBY_R2II_SEQ_DATA16:
+		case INGENIC_SLCD_SEQ_COMMAND16:
+		case INGENIC_SLCD_SEQ_DATA16:
 			if (value > 0xffff) {
 				dev_err(dev, "%s: record %u: 16-bit value 0x%x is too large\n",
 					prop, i / 2, value);
 				ret = -EINVAL;
 				goto out_free_steps;
 			}
-			step->op = type == HIBY_R2II_SEQ_COMMAND16 ?
-				INGENIC_SLCD_SEQ_CMD16 : INGENIC_SLCD_SEQ_DATA16;
+			step->op = type == INGENIC_SLCD_SEQ_COMMAND16 ?
+				INGENIC_SLCD_STEP_CMD16 : INGENIC_SLCD_STEP_DATA16;
 			break;
-		case HIBY_R2II_SEQ_DELAY_MS:
-			step->op = INGENIC_SLCD_SEQ_DELAY_MS;
+		case INGENIC_SLCD_SEQ_DELAY_MS:
+			step->op = INGENIC_SLCD_STEP_DELAY_MS;
 			if (value > INGENIC_SLCD_SEQ_MAX_DELAY_MS) {
 				dev_err(dev, "%s: record %u: delay %u exceeds %u ms\n",
 					prop, i / 2, value, INGENIC_SLCD_SEQ_MAX_DELAY_MS);
@@ -1194,15 +1194,15 @@ static int ingenic_slcd_sequence_execute(struct ingenic_slcd_drm *priv,
 		const struct ingenic_slcd_seq_step *step = &seq->steps[i];
 
 		switch (step->op) {
-		case INGENIC_SLCD_SEQ_CMD16:
+		case INGENIC_SLCD_STEP_CMD16:
 			ingenic_slcd_pio_write_command(priv, (u16)step->value);
 			x1000_slcdc_debug(priv->dev, "command: %x\n", step->value);
 			break;
-		case INGENIC_SLCD_SEQ_DATA16:
+		case INGENIC_SLCD_STEP_DATA16:
 			ingenic_slcd_pio_write_data(priv, (u16)step->value);
 			x1000_slcdc_debug(priv->dev, "data: %x\n", step->value);
 			break;
-		case INGENIC_SLCD_SEQ_DELAY_MS:
+		case INGENIC_SLCD_STEP_DELAY_MS:
 			x1000_slcdc_debug(priv->dev, "sleep: %x\n", step->value);
 			msleep(step->value);
 			break;

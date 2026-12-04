@@ -16,7 +16,7 @@ description: |
   assembly; ingenic,x1000-slcd is the generic fallback.
 
   Display sequences are fixed opcode/argument pairs.  The opcodes are
-  defined in include/dt-bindings/display/hiby,r2ii-display.h.  The property
+  defined in include/dt-bindings/display/ingenic-slcd.h.  The property
   length supplies the record count; there is no sentinel.
 
 properties:
@@ -205,8 +205,8 @@ properties:
     maxItems: 8192
     description: |
       Display power-on sequence as fixed opcode/argument pairs.  Opcodes
-      are HIBY_R2II_SEQ_COMMAND16, HIBY_R2II_SEQ_DATA16 and
-      HIBY_R2II_SEQ_DELAY_MS.
+      are INGENIC_SLCD_SEQ_COMMAND16, INGENIC_SLCD_SEQ_DATA16 and
+      INGENIC_SLCD_SEQ_DELAY_MS.
 
   hiby,enable-sequence:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -251,7 +251,7 @@ additionalProperties: false
 
 examples:
   - |
-    #include <dt-bindings/display/hiby,r2ii-display.h>
+    #include <dt-bindings/display/ingenic-slcd.h>
 
     lcd-controller@13050000 {
         compatible = "hiby,r2ii", "ingenic,x1000-slcd";
@@ -271,9 +271,9 @@ examples:
         ingenic,bootloader-init;
 
         hiby,init-sequence = <
-            HIBY_R2II_SEQ_COMMAND16 0x1100
-            HIBY_R2II_SEQ_DELAY_MS 120
-            HIBY_R2II_SEQ_COMMAND16 0x2900
+            INGENIC_SLCD_SEQ_COMMAND16 0x1100
+            INGENIC_SLCD_SEQ_DELAY_MS 120
+            INGENIC_SLCD_SEQ_COMMAND16 0x2900
         >;
     };
 ...
