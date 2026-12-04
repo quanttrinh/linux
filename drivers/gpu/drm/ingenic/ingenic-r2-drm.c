@@ -1375,6 +1375,16 @@ static int r2drm_configure_hardware(struct ingenic_slcd_drm *priv)
 	u32 mcfg, mctrl, mcfg_new, cfg, vat;
 	int ret;
 
+	/* The driver owns one reference to the LCD clock for the lifetime of
+	 * the device, including preserve-uboot mode where U-Boot left it
+	 * running.  This balances unbind/suspend/resume and is the
+	 * prerequisite for runtime PM. */
+	ret = clk_prepare_enable(priv->clk_lcd);
+	if (ret) {
+		dev_err(priv->dev, "Unable to start SLCDC clock\n");
+		return ret;
+	}
+
 	/* Preserve U-Boot's initialized panel without touching hardware. */
 	if (disp->preserve_uboot && !disp->full_init) {
 		priv->uboot_fb_phys = r2drm_property_value(priv->dev, "uboot-fb-phys");
@@ -1388,12 +1398,6 @@ static int r2drm_configure_hardware(struct ingenic_slcd_drm *priv)
 		priv->rt_data.in_dma_mode = true;
 		priv->rt_data.dma_running = true;
 		return 0;
-	}
-
-	ret = clk_prepare_enable(priv->clk_lcd);
-	if (ret) {
-		dev_err(priv->dev, "Unable to start SLCDC clock\n");
-		return ret;
 	}
 
 	clk_set_rate(priv->clk_lcd,
