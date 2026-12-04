@@ -194,6 +194,7 @@ struct ingenic_slcd_runtime_data {
 	u32 stat_cache_misses;
 	u32 stat_cache_evict;
 	bool idle_gate;
+	bool display_asleep;
 };
 
 struct ingenic_slcd_display {
@@ -1297,10 +1298,12 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 	return 0;
 }
 
-static void r2drm_execute_panel_sequence(struct ingenic_slcd_drm *priv, u16 *seq) {
+static void r2drm_execute_panel_sequence_raw(struct ingenic_slcd_drm *priv,
+					      u16 *seq)
+{
 	u16 type, value;
 
-	if (!seq || priv->disp.preserve_uboot)
+	if (!seq)
 		return;
 
 	r2drm_set_pio_mode(priv);
@@ -1335,6 +1338,16 @@ static void r2drm_execute_panel_sequence(struct ingenic_slcd_drm *priv, u16 *seq
 		}
 	}
 
+}
+
+/* Guarded variant: bring-up sequences are skipped while preserving the
+ * U-Boot logo.  Explicit screen-off/on uses the raw variant. */
+static void r2drm_execute_panel_sequence(struct ingenic_slcd_drm *priv,
+					 u16 *seq)
+{
+	if (!seq || priv->disp.preserve_uboot)
+		return;
+	r2drm_execute_panel_sequence_raw(priv, seq);
 }
 
 static void r2drm_reset_panel(struct ingenic_slcd_drm *priv)
@@ -1774,7 +1787,8 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		"idle_gate=%d\n"
 		"cache_hits=%u\n"
 		"cache_misses=%u\n"
-		"cache_evict=%u\n",
+		"cache_evict=%u\n"
+		"display_asleep=%d\n",
 		rt->stat_frames,
 		rt->stat_last_prepare_us,
 		rt->stat_last_tx_us,
@@ -1799,7 +1813,8 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		rt->idle_gate,
 		rt->stat_cache_hits,
 		rt->stat_cache_misses,
-		rt->stat_cache_evict);
+		rt->stat_cache_evict,
+		rt->display_asleep);
 }
 
 static ssize_t r2drm_sysfs_show_completion_mode(struct device *dev,
@@ -1853,6 +1868,46 @@ static ssize_t r2drm_sysfs_set_idle_gate(struct device *dev,
 	return count;
 }
 
+static ssize_t r2drm_sysfs_show_panel_power(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%d\n", priv->rt_data.display_asleep ? 0 : 1);
+}
+
+static ssize_t r2drm_sysfs_set_panel_power(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
+	unsigned long val;
+	int err;
+
+	err = kstrtoul(buf, 0, &val);
+	if (err)
+		return err;
+	if (val > 1)
+		return -EINVAL;
+
+	mutex_lock(&priv->tx_lock);
+	if (!val && !rt->display_asleep && priv->disp.sleep_sequence) {
+		r2drm_dma_pause(priv);
+		r2drm_execute_panel_sequence_raw(priv, priv->disp.sleep_sequence);
+		rt->display_asleep = true;
+		rt->dma_src_valid = false;
+		rt->panel_sync = false;
+	} else if (val && rt->display_asleep &&
+		   priv->disp.resume_sequence) {
+		r2drm_execute_panel_sequence_raw(priv, priv->disp.resume_sequence);
+		rt->display_asleep = false;
+		rt->dma_src_valid = false;
+		rt->panel_sync = false;
+	}
+	mutex_unlock(&priv->tx_lock);
+	return count;
+}
+
 static struct device_attribute r2drm_device_attrs_real[] = {
 	__ATTR(rotation_default, S_IRUGO | S_IWUSR,
 		r2drm_sysfs_show_rotation_default,
@@ -1873,6 +1928,8 @@ static struct device_attribute r2drm_device_attrs_real[] = {
 		r2drm_sysfs_set_completion_mode),
 	__ATTR(idle_gate, S_IRUGO | S_IWUSR,
 		r2drm_sysfs_show_idle_gate, r2drm_sysfs_set_idle_gate),
+	__ATTR(panel_power, S_IRUGO | S_IWUSR,
+		r2drm_sysfs_show_panel_power, r2drm_sysfs_set_panel_power),
 };
 
 static struct attribute *r2drm_device_attrs[] = {
@@ -1885,6 +1942,7 @@ static struct attribute *r2drm_device_attrs[] = {
 	&r2drm_device_attrs_real[6].attr,
 	&r2drm_device_attrs_real[7].attr,
 	&r2drm_device_attrs_real[8].attr,
+	&r2drm_device_attrs_real[9].attr,
 	NULL,
 };
 
@@ -2095,6 +2153,11 @@ r2drm_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 		r2drm_execute_panel_sequence(priv, priv->disp.enable_sequence);
 	}
 
+	if (rt_data->display_asleep) {
+		r2drm_execute_panel_sequence_raw(priv, priv->disp.resume_sequence);
+		rt_data->display_asleep = false;
+	}
+
 	drm_crtc_vblank_on(crtc);
 
 	x1000_slcdc_debug(priv->dev, "display enabled, fb addr: 0x%08x, mode name: %s\n", dst, mode->name);
@@ -2127,6 +2190,12 @@ r2drm_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 	if (!priv->disp.preserve_uboot) {
 		r2drm_dma_pause(priv);
 		r2drm_execute_panel_sequence(priv, priv->disp.disable_sequence);
+	}
+
+	if (!priv->rt_data.display_asleep && priv->disp.sleep_sequence) {
+		r2drm_dma_pause(priv);
+		r2drm_execute_panel_sequence_raw(priv, priv->disp.sleep_sequence);
+		priv->rt_data.display_asleep = true;
 	}
 
 	x1000_slcdc_debug(priv->dev, "display disabled\n");
