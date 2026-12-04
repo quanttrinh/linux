@@ -593,11 +593,6 @@
 		1 0x1100 2 0x0000 3 0x0078
 		1 0x2900 2 0x0000 3 0x0078
 	>;
-	/* 16-bit window coordinates for the panel's RGB565 bus. */
-	window-sequence = /bits/ 16 <
-		1 0x2a 4 16 4 17
-		1 0x2b 4 18 4 19
-	>;
 	write-sequence = /bits/ 16 < 1 0x2c >;
 };
 

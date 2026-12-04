@@ -24,15 +24,15 @@ config DRM_INGENIC_JZ_LCDC
 
 	  If M is selected the module will be called ingenic-drm.
 
-config DRM_INGENIC_R2
-	tristate "DRM support for HiBy R2 II SLCD (DT-configurable)"
+config DRM_INGENIC_SLCD
+	tristate "DRM support for Ingenic X1000 SLCD controllers"
 	depends on OF
 	select DRM_KMS_HELPER
 	select DRM_GEM_DMA_HELPER
 	select DRM_GEM_SHMEM_HELPER
 	help
-	  KMS driver for the X1000 SLCD controller with all board-specific
-	  register and descriptor values supplied through the device tree.
+	  KMS driver for the X1000 SLCD controller with board profiles and a
+	  DT-driven fallback.
 
 config DRM_INGENIC_IPU
 	bool "IPU support for Ingenic SoCs"

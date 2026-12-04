@@ -131,16 +131,40 @@
 
 #define JZ_SLCD_MSTATE_BUSY				BIT(0)
 
-struct device;
-struct drm_plane;
-struct drm_plane_state;
-struct platform_driver;
+/* A board assembly: fixed geometry, register and descriptor values. */
+struct ingenic_slcd_board {
+	const char *name;
+	u16 width, height;
+	u8 buswidth;
+	u8 bpp_vram, bpp_panel;
+	u16 reported_fps;
+	u32 bus_max_speed;
+	u32 pio_clock;
+	u32 lcd_lpcdr;
+	u32 dma_lpcdr;
+	u32 init_mcfg_new;
+	u32 init_mctrl;
+	u32 hw_mcfg;
+	u32 hw_mctrl;
+	u32 hw_mcfg_new;
+	u32 hw_wtime;
+	u32 hw_tas;
+	u32 hw_lcdc_cfg;
+	u32 hw_lcdc_vat;
+	u32 desc_cpos;
+	u32 desc_descsize;
+	u32 desc_cmd_data;
+	u32 desc_cmd_command;
+	bool use_pio;
+	u16 pio_rotation;
+	bool clkply_active_rising;
+	bool fmt_conv;
+	u8 sequence_format;
+	bool use_te;
+	bool bus_speed_advantage;
+	bool bootloader_init;
+};
 
-void ingenic_drm_plane_config(struct device *dev,
-			      struct drm_plane *plane, u32 fourcc);
-void ingenic_drm_plane_disable(struct device *dev, struct drm_plane *plane);
-bool ingenic_drm_map_noncoherent(const struct device *dev);
-
-extern struct platform_driver *ingenic_ipu_driver_ptr;
+extern const struct ingenic_slcd_board ingenic_r2ii_board;
 
 #endif /* DRIVERS_GPU_DRM_INGENIC_X1000_SLCDC_DRM_H */
