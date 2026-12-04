@@ -173,6 +173,14 @@ struct ingenic_slcd_runtime_data {
 	u32 stat_prep_loop_us;
 	u32 stat_prep_sync_us;
 	bool dma_src_valid;
+	bool panel_sync;
+
+	/* Completion observer: 0 = legacy BUSY/DMASTART, 1 = + new EOF. */
+	int completion_mode;
+	u32 stat_eof_ok;
+	u32 stat_eof_timeouts;
+	u32 stat_eof_early;
+	u32 stat_eof_us;
 };
 
 struct ingenic_slcd_display {
@@ -815,7 +823,7 @@ static int r2drm_wait_eof(struct ingenic_slcd_drm *priv)
 
 	return regmap_read_poll_timeout(priv->map, JZ_REG_LCD_STATE, var,
 					var & JZ_LCD_STATE_EOF_IRQ,
-					100, 500 * USEC_PER_MSEC);
+					50, 50 * USEC_PER_MSEC);
 }
 
 static void r2drm_dma_trace(struct ingenic_slcd_drm *priv, const char *tag)
@@ -859,7 +867,8 @@ static void r2drm_dma_trace_desc(struct ingenic_slcd_drm *priv)
 static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 {
 	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
-	u32 mctrl;
+	u32 mctrl, state;
+	u64 t_start = 0;
 	int ret;
 
 	mutex_lock(&priv->tx_lock);
@@ -913,6 +922,13 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	regmap_write(priv->map, JZ_REG_LCD_DA0, dma_hwdesc_addr(priv, 0));
 	dma_wmb();
 	r2drm_quick_enable(priv);
+	t_start = ktime_get_ns();
+
+	/* A stale EOF means the pre-start clear did not latch; the poll
+	 * below would then return immediately and prove nothing. */
+	regmap_read(priv->map, JZ_REG_LCD_STATE, &state);
+	if (state & JZ_LCD_STATE_EOF_IRQ)
+		rt->stat_eof_early++;
 
 	/* 5. Wait for the frame and its bus traffic to drain. */
 	ret = r2drm_wait_start_clear(priv);
@@ -920,6 +936,22 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 		dev_err(priv->dev, "tx: DMASTART never cleared\n");
 		goto out_stop;
 	}
+
+	/* DMASTART is a single-mode restart control, not a frame fence.
+	 * When enabled, also require a freshly latched pixel-frame EOF. */
+	if (rt->completion_mode) {
+		ret = r2drm_wait_eof(priv);
+		if (ret) {
+			rt->stat_eof_timeouts++;
+			dev_warn_once(priv->dev,
+				      "tx: pixel EOF timeout, falling back to drain\n");
+		} else {
+			rt->stat_eof_ok++;
+			rt->stat_eof_us =
+				(u32)(ktime_get_ns() - t_start) / 1000;
+		}
+	}
+
 	ret = r2drm_poll_busy_timeout(priv);
 	if (ret) {
 		dev_err(priv->dev, "tx: post-frame drain timeout\n");
@@ -1705,7 +1737,13 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		"avg_total_us=%u\n"
 		"prep_vmap_us=%u\n"
 		"prep_loop_us=%u\n"
-		"prep_sync_us=%u\n",
+		"prep_sync_us=%u\n"
+		"completion_mode=%d\n"
+		"eof_ok=%u\n"
+		"eof_timeouts=%u\n"
+		"eof_early=%u\n"
+		"eof_us=%u\n"
+		"panel_sync=%d\n",
 		rt->stat_frames,
 		rt->stat_last_prepare_us,
 		rt->stat_last_tx_us,
@@ -1715,7 +1753,37 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		rt->stat_total_us / n,
 		rt->stat_prep_vmap_us,
 		rt->stat_prep_loop_us,
-		rt->stat_prep_sync_us);
+		rt->stat_prep_sync_us,
+		rt->completion_mode,
+		rt->stat_eof_ok,
+		rt->stat_eof_timeouts,
+		rt->stat_eof_early,
+		rt->stat_eof_us,
+		rt->panel_sync);
+}
+
+static ssize_t r2drm_sysfs_show_completion_mode(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%d\n", priv->rt_data.completion_mode);
+}
+
+static ssize_t r2drm_sysfs_set_completion_mode(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+	unsigned long val;
+	int err;
+
+	err = kstrtoul(buf, 0, &val);
+	if (err)
+		return err;
+	if (val > 1)
+		return -EINVAL;
+	priv->rt_data.completion_mode = val;
+	return count;
 }
 
 static struct device_attribute r2drm_device_attrs_real[] = {
@@ -1733,6 +1801,9 @@ static struct device_attribute r2drm_device_attrs_real[] = {
 		r2drm_sysfs_show_dma_lpcdr, r2drm_sysfs_set_dma_lpcdr),
 	__ATTR(tx_stats, S_IRUGO,
 		r2drm_sysfs_show_tx_stats, NULL),
+	__ATTR(completion_mode, S_IRUGO | S_IWUSR,
+		r2drm_sysfs_show_completion_mode,
+		r2drm_sysfs_set_completion_mode),
 };
 
 static struct attribute *r2drm_device_attrs[] = {
@@ -1743,6 +1814,7 @@ static struct attribute *r2drm_device_attrs[] = {
 	&r2drm_device_attrs_real[4].attr,
 	&r2drm_device_attrs_real[5].attr,
 	&r2drm_device_attrs_real[6].attr,
+	&r2drm_device_attrs_real[7].attr,
 	NULL,
 };
 
@@ -1939,6 +2011,7 @@ r2drm_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 
 	timer_setup(&rt_data->idle_timer, r2drm_idle_timer_callback, 0);
 	rt_data->dma_src_valid = false;
+	rt_data->panel_sync = false;
 
 	if (!priv->disp.preserve_uboot) {
 		r2drm_dma_pause(priv);
@@ -1966,6 +2039,7 @@ r2drm_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 
 	del_timer(&priv->rt_data.idle_timer);
 	priv->rt_data.dma_src_valid = false;
+	priv->rt_data.panel_sync = false;
 
 	drm_crtc_vblank_off(crtc);
 
@@ -2138,6 +2212,9 @@ static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 	}
 
 	if (x2 > x1 && y2 > y1) {
+		dma_sync_single_for_cpu(priv->dev, priv->dma_src_dma,
+				priv->frame_size, DMA_TO_DEVICE);
+
 		src = slot->data[0].vaddr;
 		pitch_px = fb->pitches[0] / 4;
 		r2drm_transpose_rect(src, pitch_px, dst, W, H, x1, y1, x2, y2);
@@ -2197,10 +2274,16 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 								  plane_state,
 								  &damage)) {
 				dmg = &damage;
+			} else if (!rt_data->panel_sync) {
+				/* Explicit empty damage, but the panel is not known
+				 * to show the shadow yet: force a full update. */
+				dmg = NULL;
 			} else {
-				damage = (struct drm_rect){ .x1 = 0, .y1 = 0,
-							    .x2 = 0, .y2 = 0 };
-				dmg = &damage;
+				/* Explicit empty damage and the panel already
+				 * shows the shadow: there is nothing to send. */
+				dmg = NULL;
+				r2drm_process_crtc_vblank_event(crtc);
+				return;
 			}
 
 			t0 = ktime_get_ns();
@@ -2216,7 +2299,13 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 			rt_data->dma_src_valid = true;
 			t1 = ktime_get_ns();
 			r2drm_update_hwdesc_fb_phys(priv, priv->dma_src_dma);
-			r2drm_run_transaction(priv);
+			if (r2drm_run_transaction(priv)) {
+				rt_data->panel_sync = false;
+				dev_warn_ratelimited(priv->dev,
+						     "tx: frame not synchronized\n");
+			} else {
+				rt_data->panel_sync = true;
+			}
 			t2 = ktime_get_ns();
 			r2drm_process_crtc_vblank_event(crtc);
 			t3 = ktime_get_ns();
@@ -2518,6 +2607,7 @@ static int r2drm_bind(struct device *dev)
 
 	mutex_init(&priv->tx_lock);
 	mutex_init(&priv->fb_cache_lock);
+	priv->rt_data.completion_mode = 1;
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret) {
