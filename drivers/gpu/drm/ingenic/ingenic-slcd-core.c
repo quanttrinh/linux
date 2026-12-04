@@ -194,6 +194,22 @@ struct ingenic_slcd_runtime_data {
 
 
 
+enum ingenic_slcd_seq_op {
+	INGENIC_SLCD_SEQ_CMD16,
+	INGENIC_SLCD_SEQ_DATA16,
+	INGENIC_SLCD_SEQ_DELAY_MS,
+};
+
+struct ingenic_slcd_seq_step {
+	enum ingenic_slcd_seq_op op;
+	u32 value;
+};
+
+struct ingenic_slcd_sequence {
+	struct ingenic_slcd_seq_step *steps;
+	unsigned int count;
+};
+
 struct ingenic_slcd_display {
 	u16 width;
 	u16 height;
@@ -238,12 +254,13 @@ struct ingenic_slcd_display {
 	bool wr_active_high;
 	bool dc_command_high;
 
-	u16 *init_sequence;
-	u16 *sleep_sequence;
-	u16 *resume_sequence;
-	u16 *enable_sequence;
-	u16 *disable_sequence;
-	u16 *write_sequence;
+	struct ingenic_slcd_sequence init_sequence;
+	struct ingenic_slcd_sequence sleep_sequence;
+	struct ingenic_slcd_sequence resume_sequence;
+	struct ingenic_slcd_sequence enable_sequence;
+	struct ingenic_slcd_sequence disable_sequence;
+	struct ingenic_slcd_sequence write_sequence;
+	u16 write_cmd;
 
 
 	struct gpio_desc *gpio_reset, *gpio_rd;
@@ -352,8 +369,10 @@ static inline dma_addr_t dma_command_addr(const struct ingenic_slcd_drm *priv,
 
 
 
-static void ingenic_slcd_execute_panel_sequence_raw(struct ingenic_slcd_drm *priv,
-					     u16 *seq);
+static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
+				       struct ingenic_slcd_sequence *seq);
+static int ingenic_slcd_sequence_execute(struct ingenic_slcd_drm *priv,
+					 const struct ingenic_slcd_sequence *seq);
 
 static inline void ingenic_slcd_quick_enable(struct ingenic_slcd_drm *priv)
 {
@@ -586,8 +605,7 @@ static void ingenic_slcd_configure_hwdesc(struct ingenic_slcd_drm *priv)
 	if (priv->disp.bpp_vram == 16)
 		len = (len + 1) / 2;
 
-	if (disp->write_sequence)
-		write_cmd = disp->write_sequence[1];
+	write_cmd = disp->write_cmd;
 
 	if (sf == 1) {
 		write_cmd = (u16)be16_to_cpu((__force __be16)(u16)write_cmd);
@@ -861,40 +879,6 @@ static u32 ingenic_slcd_property_value(struct device *dev, const char *propname)
 	return val;
 }
 
-// @return		0 is success
-static int ingenic_slcd_property_array_value(struct device *dev, const char *propname, u16 **out_values,
-	unsigned *out_count)
-{
-	int count, ret;
-	u16 *values;
-
-	count = device_property_count_u16(dev, propname);
-	if (count < 0)
-		return count;
-	if (count == 0 || count % 2)
-		return -EINVAL;
-
-	values = kmalloc_array(count + 2, sizeof(*values), GFP_KERNEL);
-	if (!values)
-		return -ENOMEM;
-
-	values[count] = 0;
-	values[count+1] = 0;
-
-	ret = device_property_read_u16_array(dev, propname, values, count);
-	if (ret) {
-		dev_err(dev, "unable to read props\n");
-		kfree(values);
-	} else {
-		if (out_values)
-			*out_values = values;
-		if (out_count)
-			*out_count = count;
-	}
-
-	return ret;
-}
-
 static struct drm_display_mode ingenic_slcd_display_mode(u16 width,
 					      u16 height, u16 fps, const char *tag)
 {
@@ -929,6 +913,7 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	struct ingenic_slcd_display *disp = &priv->disp;
 
 	unsigned int vals[2];
+	int ret;
 
 #define INGENIC_SLCD_U32(field, prop) \
 	disp->field = ingenic_slcd_property_value(dev, prop)
@@ -1048,12 +1033,29 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	INGENIC_SLCD_U32(sequence_format, "ingenic,sequence-format");
 #undef INGENIC_SLCD_U32
 
-	ingenic_slcd_property_array_value(dev, "ingenic,init-sequence", &disp->init_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "ingenic,sleep-sequence", &disp->sleep_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "ingenic,resume-sequence", &disp->resume_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "ingenic,enable-sequence", &disp->enable_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "ingenic,disable-sequence", &disp->disable_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "ingenic,write-sequence", &disp->write_sequence, NULL);
+	ret = ingenic_slcd_sequence_parse(dev, "ingenic,init-sequence", &disp->init_sequence);
+	if (ret)
+		return ret;
+	ret = ingenic_slcd_sequence_parse(dev, "ingenic,sleep-sequence", &disp->sleep_sequence);
+	if (ret)
+		return ret;
+	ret = ingenic_slcd_sequence_parse(dev, "ingenic,resume-sequence", &disp->resume_sequence);
+	if (ret)
+		return ret;
+	ret = ingenic_slcd_sequence_parse(dev, "ingenic,enable-sequence", &disp->enable_sequence);
+	if (ret)
+		return ret;
+	ret = ingenic_slcd_sequence_parse(dev, "ingenic,disable-sequence", &disp->disable_sequence);
+	if (ret)
+		return ret;
+	ret = ingenic_slcd_sequence_parse(dev, "ingenic,write-sequence", &disp->write_sequence);
+	if (ret)
+		return ret;
+
+	disp->write_cmd = 0x2c;
+	if (disp->write_sequence.count > 0 &&
+	    disp->write_sequence.steps[0].op == INGENIC_SLCD_SEQ_CMD16)
+		disp->write_cmd = disp->write_sequence.steps[0].value;
 
 	// Change FPS a little bit to prevent 180 and 270 get discarded by the arrogant drm internals
 	priv->mode[0] = ingenic_slcd_display_mode(disp->width, disp->height, disp->reported_fps - 1, "_0");
@@ -1067,46 +1069,142 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	return 0;
 }
 
-static void ingenic_slcd_execute_panel_sequence_raw(struct ingenic_slcd_drm *priv,
-					      u16 *seq)
-{
-	u16 type, value;
+#define INGENIC_SLCD_SEQ_MAX_STEPS		4096
+#define INGENIC_SLCD_SEQ_MAX_DELAY_MS		1000
+#define INGENIC_SLCD_SEQ_MAX_TOTAL_DELAY_MS	5000
 
-	if (!seq)
-		return;
+static void ingenic_slcd_sequence_free(struct ingenic_slcd_sequence *seq)
+{
+	kfree(seq->steps);
+	seq->steps = NULL;
+	seq->count = 0;
+}
+
+static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
+				       struct ingenic_slcd_sequence *seq)
+{
+	struct ingenic_slcd_seq_step *steps;
+	unsigned int total_delay = 0;
+	unsigned int i;
+	u16 *values;
+	int count;
+	int ret;
+
+	memset(seq, 0, sizeof(*seq));
+
+	if (!device_property_present(dev, prop))
+		return 0;
+
+	count = device_property_count_u16(dev, prop);
+	if (count < 0)
+		return dev_err_probe(dev, count, "%s: invalid cell count\n", prop);
+	if (!count)
+		return 0;
+	if (count % 2)
+		return dev_err_probe(dev, -EINVAL,
+				     "%s: odd cell count %d\n", prop, count);
+	if (count / 2 > INGENIC_SLCD_SEQ_MAX_STEPS)
+		return dev_err_probe(dev, -E2BIG,
+				     "%s: too many records\n", prop);
+
+	values = kmalloc_array(count, sizeof(*values), GFP_KERNEL);
+	if (!values)
+		return -ENOMEM;
+
+	ret = device_property_read_u16_array(dev, prop, values, count);
+	if (ret) {
+		dev_err(dev, "%s: cannot read sequence\n", prop);
+		goto out_free_values;
+	}
+
+	steps = kmalloc_array(count / 2, sizeof(*steps), GFP_KERNEL);
+	if (!steps) {
+		ret = -ENOMEM;
+		goto out_free_values;
+	}
+
+	for (i = 0; i < count; i += 2) {
+		struct ingenic_slcd_seq_step *step = &steps[i / 2];
+		u16 type = values[i];
+		u16 value = values[i + 1];
+
+		switch (type) {
+		case 1:
+			step->op = INGENIC_SLCD_SEQ_CMD16;
+			break;
+		case 2:
+			step->op = INGENIC_SLCD_SEQ_DATA16;
+			break;
+		case 3:
+			step->op = INGENIC_SLCD_SEQ_DELAY_MS;
+			if (value > INGENIC_SLCD_SEQ_MAX_DELAY_MS) {
+				dev_err(dev, "%s: record %u: delay %u exceeds %u ms\n",
+					prop, i / 2, value, INGENIC_SLCD_SEQ_MAX_DELAY_MS);
+				ret = -EINVAL;
+				goto out_free_steps;
+			}
+			total_delay += value;
+			if (total_delay > INGENIC_SLCD_SEQ_MAX_TOTAL_DELAY_MS) {
+				dev_err(dev, "%s: total delay exceeds %u ms\n",
+					prop, INGENIC_SLCD_SEQ_MAX_TOTAL_DELAY_MS);
+				ret = -EINVAL;
+				goto out_free_steps;
+			}
+			break;
+		default:
+			dev_err(dev, "%s: record %u: invalid opcode %u\n",
+				prop, i / 2, type);
+			ret = -EINVAL;
+			goto out_free_steps;
+		}
+
+		step->value = value;
+	}
+
+	seq->steps = steps;
+	seq->count = count / 2;
+	kfree(values);
+	return 0;
+
+out_free_steps:
+	kfree(steps);
+out_free_values:
+	kfree(values);
+	return ret;
+}
+
+static int ingenic_slcd_sequence_execute(struct ingenic_slcd_drm *priv,
+					 const struct ingenic_slcd_sequence *seq)
+{
+	unsigned int i;
+
+	if (!seq->count)
+		return 0;
 
 	ingenic_slcd_set_pio_mode(priv);
 
-	for (unsigned i=0; ; i++) {
-		if (i % 2) { // Odd: Value
-			value = seq[i];
+	for (i = 0; i < seq->count; i++) {
+		const struct ingenic_slcd_seq_step *step = &seq->steps[i];
 
-			switch (type) {
-			case 1: // Command
-				ingenic_slcd_pio_write_command(priv, value);
-				x1000_slcdc_debug(priv->dev, "command: %x\n", value);
-				break;
-			case 2: // Data
-				ingenic_slcd_pio_write_data(priv, value);
-				x1000_slcdc_debug(priv->dev, "data: %x\n", value);
-				break;
-			case 3: // Sleep (ms)
-				x1000_slcdc_debug(priv->dev, "sleep: %x\n", value);
-				msleep(value);
-				break;
-			default:
-				x1000_slcdc_debug(priv->dev, "unknown type %x: %x\n", type, value);
-				break;
-			}
-		} else { // Even: Type
-			type = seq[i];
-			if (type == 0) {
-				x1000_slcdc_debug(priv->dev, "done, cnt=%u\n", i);
-				break;
-			}
+		switch (step->op) {
+		case INGENIC_SLCD_SEQ_CMD16:
+			ingenic_slcd_pio_write_command(priv, (u16)step->value);
+			x1000_slcdc_debug(priv->dev, "command: %x\n", step->value);
+			break;
+		case INGENIC_SLCD_SEQ_DATA16:
+			ingenic_slcd_pio_write_data(priv, (u16)step->value);
+			x1000_slcdc_debug(priv->dev, "data: %x\n", step->value);
+			break;
+		case INGENIC_SLCD_SEQ_DELAY_MS:
+			x1000_slcdc_debug(priv->dev, "sleep: %x\n", step->value);
+			msleep(step->value);
+			break;
+		default:
+			return -EINVAL;
 		}
 	}
 
+	return 0;
 }
 
 static void ingenic_slcd_reset_panel(struct ingenic_slcd_drm *priv)
@@ -1218,7 +1316,7 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	ingenic_slcd_quick_enable(priv);
 	ingenic_slcd_reset_panel(priv);
 	msleep(1000);
-	ingenic_slcd_execute_panel_sequence_raw(priv, disp->init_sequence);
+	ingenic_slcd_sequence_execute(priv, &disp->init_sequence);
 
 	regmap_update_bits(priv->map, JZ_REG_LCD_CTRL, JZ_LCD_CTRL_BURST_MASK,
 			   JZ_LCD_CTRL_BURST_64);
@@ -1662,15 +1760,15 @@ static ssize_t ingenic_slcd_sysfs_set_panel_power(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&priv->tx_lock);
-	if (!val && !rt->display_asleep && priv->disp.sleep_sequence) {
+	if (!val && !rt->display_asleep && priv->disp.sleep_sequence.count) {
 		ingenic_slcd_dma_pause(priv);
-		ingenic_slcd_execute_panel_sequence_raw(priv, priv->disp.sleep_sequence);
+		ingenic_slcd_sequence_execute(priv, &priv->disp.sleep_sequence);
 		rt->display_asleep = true;
 		rt->dma_src_valid = false;
 		rt->panel_sync = false;
 	} else if (val && rt->display_asleep &&
-		   priv->disp.resume_sequence) {
-		ingenic_slcd_execute_panel_sequence_raw(priv, priv->disp.resume_sequence);
+		   priv->disp.resume_sequence.count) {
+		ingenic_slcd_sequence_execute(priv, &priv->disp.resume_sequence);
 		rt->display_asleep = false;
 		rt->dma_src_valid = false;
 		rt->panel_sync = false;
@@ -1844,7 +1942,7 @@ ingenic_slcd_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 	rt_data->panel_sync = false;
 
 	if (rt_data->display_asleep) {
-		ingenic_slcd_execute_panel_sequence_raw(priv, priv->disp.resume_sequence);
+		ingenic_slcd_sequence_execute(priv, &priv->disp.resume_sequence);
 		rt_data->display_asleep = false;
 	}
 
@@ -1877,11 +1975,11 @@ ingenic_slcd_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 	}
 
 	ingenic_slcd_dma_pause(priv);
-	ingenic_slcd_execute_panel_sequence_raw(priv, priv->disp.disable_sequence);
+	ingenic_slcd_sequence_execute(priv, &priv->disp.disable_sequence);
 
-	if (!priv->rt_data.display_asleep && priv->disp.sleep_sequence) {
+	if (!priv->rt_data.display_asleep && priv->disp.sleep_sequence.count) {
 		ingenic_slcd_dma_pause(priv);
-		ingenic_slcd_execute_panel_sequence_raw(priv, priv->disp.sleep_sequence);
+		ingenic_slcd_sequence_execute(priv, &priv->disp.sleep_sequence);
 		priv->rt_data.display_asleep = true;
 	}
 
@@ -2620,11 +2718,6 @@ static void ingenic_slcd_hotplug_work(struct work_struct *work)
 		drm_fb_helper_hotplug_event(priv->drm.fb_helper);
 }
 
-static inline void kfree_if_not_null(void *p) {
-	if (p)
-		kfree(p);
-}
-
 static void ingenic_slcd_unbind(struct device *dev)
 {
 	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
@@ -2639,12 +2732,12 @@ static void ingenic_slcd_unbind(struct device *dev)
 	ingenic_slcd_controller_disable(priv);
 	drm_dev_unplug(&priv->drm);
 
-	kfree_if_not_null(&disp->init_sequence);
-	kfree_if_not_null(&disp->sleep_sequence);
-	kfree_if_not_null(&disp->resume_sequence);
-	kfree_if_not_null(&disp->enable_sequence);
-	kfree_if_not_null(&disp->disable_sequence);
-	kfree_if_not_null(&disp->write_sequence);
+	ingenic_slcd_sequence_free(&disp->init_sequence);
+	ingenic_slcd_sequence_free(&disp->sleep_sequence);
+	ingenic_slcd_sequence_free(&disp->resume_sequence);
+	ingenic_slcd_sequence_free(&disp->enable_sequence);
+	ingenic_slcd_sequence_free(&disp->disable_sequence);
+	ingenic_slcd_sequence_free(&disp->write_sequence);
 
 	dmam_free_coherent(dev, sizeof(*priv->dma_hwdescs), priv->dma_hwdescs, priv->dma_hwdescs_phys);
 
@@ -2673,7 +2766,7 @@ static int __maybe_unused ingenic_slcd_suspend(struct device *dev)
 		return ret;
 
 	ingenic_slcd_controller_disable(priv);
-	ingenic_slcd_execute_panel_sequence_raw(priv, priv->disp.sleep_sequence);
+	ingenic_slcd_sequence_execute(priv, &priv->disp.sleep_sequence);
 	ingenic_slcd_poll_busy(priv);
 
 	clk_disable_unprepare(priv->clk_lcd);
@@ -2694,7 +2787,7 @@ static int __maybe_unused ingenic_slcd_resume(struct device *dev)
 		return ret;
 	}
 
-	ingenic_slcd_execute_panel_sequence_raw(priv, priv->disp.resume_sequence);
+	ingenic_slcd_sequence_execute(priv, &priv->disp.resume_sequence);
 	ingenic_slcd_poll_busy(priv);
 	ingenic_slcd_controller_enable(priv);
 
