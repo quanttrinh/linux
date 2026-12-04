@@ -122,6 +122,10 @@
 /* Tile edge (in pixels) for the cache-blocked 270-degree transpose. */
 #define R2DRM_TRANSPOSE_TILE	16
 
+/* Bounded multi-rect damage processing. */
+#define R2DRM_MAX_DAMAGE_RECTS		8
+#define R2DRM_DAMAGE_RECT_OVERHEAD_PX	512
+
 /* Number of framebuffer GEM mappings kept alive between commits.  Keeping
  * the shmem vmap resident avoids a vmap/vunmap pair (~2 ms) per frame. */
 #define R2DRM_FB_CACHE_MAX	4
@@ -181,6 +185,11 @@ struct ingenic_slcd_runtime_data {
 	u32 stat_eof_timeouts;
 	u32 stat_eof_early;
 	u32 stat_eof_us;
+	u32 stat_damage_clips;
+	u32 stat_damage_rects;
+	u32 stat_damage_area;
+	u32 stat_damage_mode;
+	u32 stat_noop;
 };
 
 struct ingenic_slcd_display {
@@ -1743,7 +1752,12 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		"eof_timeouts=%u\n"
 		"eof_early=%u\n"
 		"eof_us=%u\n"
-		"panel_sync=%d\n",
+		"panel_sync=%d\n"
+		"damage_clips=%u\n"
+		"damage_rects=%u\n"
+		"damage_area=%u\n"
+		"damage_mode=%u\n"
+		"noop=%u\n",
 		rt->stat_frames,
 		rt->stat_last_prepare_us,
 		rt->stat_last_tx_us,
@@ -1759,7 +1773,12 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 		rt->stat_eof_timeouts,
 		rt->stat_eof_early,
 		rt->stat_eof_us,
-		rt->panel_sync);
+		rt->panel_sync,
+		rt->stat_damage_clips,
+		rt->stat_damage_rects,
+		rt->stat_damage_area,
+		rt->stat_damage_mode,
+		rt->stat_noop);
 }
 
 static ssize_t r2drm_sysfs_show_completion_mode(struct device *dev,
@@ -2163,15 +2182,126 @@ static void r2drm_transpose_rect(const u32 *src, unsigned pitch_px, u32 *dst,
 	}
 }
 
+static unsigned int r2drm_rect_area(const struct drm_rect *r)
+{
+	return (unsigned int)(r->x2 - r->x1) *
+	       (unsigned int)(r->y2 - r->y1);
+}
+
+/* Merge two rectangles only when the union is not much larger than their
+ * combined area, i.e. they overlap or are close enough that merging is free. */
+static void r2drm_merge_damage(struct drm_rect *rects, unsigned int *count)
+{
+	unsigned int i, j;
+	bool changed = true;
+
+	while (changed && *count > 1) {
+		changed = false;
+		for (i = 0; i < *count && !changed; i++) {
+			for (j = i + 1; j < *count; j++) {
+				struct drm_rect u;
+				u64 merged_area, sum_area;
+
+				u.x1 = min(rects[i].x1, rects[j].x1);
+				u.y1 = min(rects[i].y1, rects[j].y1);
+				u.x2 = max(rects[i].x2, rects[j].x2);
+				u.y2 = max(rects[i].y2, rects[j].y2);
+				merged_area = r2drm_rect_area(&u);
+				sum_area = (u64)r2drm_rect_area(&rects[i]) +
+					   r2drm_rect_area(&rects[j]);
+				if (merged_area * 4 <= sum_area * 5) {
+					rects[i] = u;
+					rects[j] = rects[--(*count)];
+					changed = true;
+					break;
+				}
+			}
+		}
+	}
+}
+
+/* Collect the validated damage clips, merge cheap neighbours, and bound the
+ * result.  Returns >0 with @rects filled, or 0 when there is no visible
+ * damage (@no_damage set). */
+static unsigned int r2drm_collect_damage(struct ingenic_slcd_drm *priv,
+					 const struct drm_plane_state *old_state,
+					 struct drm_plane_state *state,
+					 struct drm_rect *rects,
+					 bool *no_damage)
+{
+	struct drm_atomic_helper_damage_iter iter;
+	struct drm_rect clip, all;
+	unsigned int raw = 0, n = 0, i;
+	int W = priv->disp.width, H = priv->disp.height;
+	u64 sum = 0;
+	bool overflow = false;
+
+	*no_damage = false;
+	all.x1 = all.y1 = 0x7fffffff;
+	all.x2 = all.y2 = 0;
+
+	drm_atomic_helper_damage_iter_init(&iter, old_state, state);
+	drm_atomic_for_each_plane_damage(&iter, &clip) {
+		clip.x1 = max(clip.x1, 0);
+		clip.y1 = max(clip.y1, 0);
+		clip.x2 = min(clip.x2, W);
+		clip.y2 = min(clip.y2, H);
+		if (clip.x2 <= clip.x1 || clip.y2 <= clip.y1)
+			continue;
+		raw++;
+		all.x1 = min(all.x1, clip.x1);
+		all.y1 = min(all.y1, clip.y1);
+		all.x2 = max(all.x2, clip.x2);
+		all.y2 = max(all.y2, clip.y2);
+		if (n < R2DRM_MAX_DAMAGE_RECTS)
+			rects[n++] = clip;
+		else
+			overflow = true;
+	}
+
+	priv->rt_data.stat_damage_clips = raw;
+	if (!raw) {
+		*no_damage = true;
+		priv->rt_data.stat_damage_rects = 0;
+		priv->rt_data.stat_damage_area = 0;
+		priv->rt_data.stat_damage_mode = 0;
+		return 0;
+	}
+
+	if (overflow) {
+		n = 1;
+		rects[0] = all;
+	} else {
+		r2drm_merge_damage(rects, &n);
+		for (i = 0; i < n; i++)
+			sum += r2drm_rect_area(&rects[i]);
+		if (n > 1 &&
+		    sum + (u64)n * R2DRM_DAMAGE_RECT_OVERHEAD_PX >=
+		    (u64)r2drm_rect_area(&all)) {
+			n = 1;
+			rects[0] = all;
+		}
+	}
+
+	sum = 0;
+	for (i = 0; i < n; i++)
+		sum += r2drm_rect_area(&rects[i]);
+	priv->rt_data.stat_damage_rects = n;
+	priv->rt_data.stat_damage_area = (u32)sum;
+	priv->rt_data.stat_damage_mode = n > 1 ? 2 : 1;
+	return n;
+}
+
 static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 				     struct drm_framebuffer *fb,
-				     const struct drm_rect *damage)
+				     const struct drm_rect *rects,
+				     unsigned int nrects)
 {
 	struct r2drm_fb_map *slot;
 	const u32 *src;
 	u32 *dst = priv->dma_src_cpu;
 	unsigned W = priv->disp.width, H = priv->disp.height;
-	unsigned pitch_px, x1, y1, x2, y2;
+	unsigned pitch_px, i;
 	u64 t0, t1, t2, t3;
 	int ret;
 
@@ -2199,26 +2329,26 @@ static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 		return -EOPNOTSUPP;
 	}
 
-	if (damage) {
-		x1 = clamp_t(unsigned, damage->x1, 0, W);
-		y1 = clamp_t(unsigned, damage->y1, 0, H);
-		x2 = clamp_t(unsigned, damage->x2, 0, W);
-		y2 = clamp_t(unsigned, damage->y2, 0, H);
-	} else {
-		x1 = 0;
-		y1 = 0;
-		x2 = W;
-		y2 = H;
-	}
-
-	if (x2 > x1 && y2 > y1) {
-		dma_sync_single_for_cpu(priv->dev, priv->dma_src_dma,
+	src = slot->data[0].vaddr;
+	pitch_px = fb->pitches[0] / 4;
+	dma_sync_single_for_cpu(priv->dev, priv->dma_src_dma,
 				priv->frame_size, DMA_TO_DEVICE);
 
-		src = slot->data[0].vaddr;
-		pitch_px = fb->pitches[0] / 4;
-		r2drm_transpose_rect(src, pitch_px, dst, W, H, x1, y1, x2, y2);
+	if (!rects || !nrects) {
+		r2drm_transpose_rect(src, pitch_px, dst, W, H, 0, 0, W, H);
+	} else {
+		for (i = 0; i < nrects; i++) {
+			unsigned x1 = clamp_t(unsigned, rects[i].x1, 0, W);
+			unsigned y1 = clamp_t(unsigned, rects[i].y1, 0, H);
+			unsigned x2 = clamp_t(unsigned, rects[i].x2, 0, W);
+			unsigned y2 = clamp_t(unsigned, rects[i].y2, 0, H);
+
+			if (x2 > x1 && y2 > y1)
+				r2drm_transpose_rect(src, pitch_px, dst, W, H,
+						     x1, y1, x2, y2);
+		}
 	}
+
 	t2 = ktime_get_ns();
 	mutex_unlock(&priv->fb_cache_lock);
 
@@ -2254,8 +2384,10 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 		 * native-order opaque DMA buffer, skipping the intermediate
 		 * coherent landscape copy. */
 		if (priv->disp.preserve_uboot && !priv->disp.use_pio) {
-			struct drm_rect damage;
+			struct drm_rect rects[R2DRM_MAX_DAMAGE_RECTS];
 			const struct drm_rect *dmg;
+			unsigned int nrects = 0;
+			bool no_damage = false;
 			u64 t0, t1, t2, t3;
 
 			if (!rt_data->preserve_switched) {
@@ -2265,29 +2397,42 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 				return;
 			}
 
-			/* Damage clips are in framebuffer coordinates.  When the
-			 * client supplies none (or changes the fb), the helper
-			 * yields the full plane, so legacy flips still work. */
-			if (!rt_data->dma_src_valid) {
+			/* Damage clips are in framebuffer coordinates.  The
+			 * iterator yields the full plane when no damage was
+			 * supplied (legacy flips still work) and nothing when
+			 * an explicit, entirely invisible damage set is used. */
+			if (!rt_data->dma_src_valid || !old_plane_state) {
 				dmg = NULL;
-			} else if (drm_atomic_helper_damage_merged(old_plane_state,
-								  plane_state,
-								  &damage)) {
-				dmg = &damage;
-			} else if (!rt_data->panel_sync) {
-				/* Explicit empty damage, but the panel is not known
-				 * to show the shadow yet: force a full update. */
-				dmg = NULL;
+				rt_data->stat_damage_clips = 0;
+				rt_data->stat_damage_rects = 1;
+				rt_data->stat_damage_area =
+					priv->disp.width * priv->disp.height;
+				rt_data->stat_damage_mode = 0;
 			} else {
-				/* Explicit empty damage and the panel already
-				 * shows the shadow: there is nothing to send. */
-				dmg = NULL;
-				r2drm_process_crtc_vblank_event(crtc);
-				return;
+				nrects = r2drm_collect_damage(priv,
+							      old_plane_state,
+							      plane_state,
+							      rects, &no_damage);
+				if (nrects) {
+					dmg = rects;
+				} else if (no_damage && rt_data->panel_sync) {
+					/* No visible change and the panel already
+					 * shows the shadow: nothing to send. */
+					rt_data->stat_noop++;
+					r2drm_process_crtc_vblank_event(crtc);
+					return;
+				} else {
+					dmg = NULL;
+					rt_data->stat_damage_rects = 1;
+					rt_data->stat_damage_area =
+						priv->disp.width * priv->disp.height;
+					rt_data->stat_damage_mode = 0;
+				}
 			}
 
 			t0 = ktime_get_ns();
-			if (r2drm_prepare_dma_from_fb(priv, fb, dmg)) {
+			if (r2drm_prepare_dma_from_fb(priv, fb, dmg,
+						      dmg ? nrects : 0)) {
 				if (r2drm_copy_framebuffer(priv, fb)) {
 					dev_err_once(priv->dev,
 						     "framebuffer copy failed\n");
