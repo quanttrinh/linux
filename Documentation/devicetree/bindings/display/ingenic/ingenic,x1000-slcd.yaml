@@ -100,14 +100,6 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: DMA clock divider register value.
 
-  ingenic,init-mcfg-new:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Initial SLCD MCFG_NEW value.
-
-  ingenic,init-mctrl:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Initial SLCD MCTRL value.
-
   ingenic,pio-rotation:
     $ref: /schemas/types.yaml#/definitions/uint32
     enum: [0, 90, 180, 270]
@@ -163,42 +155,6 @@ properties:
   ingenic,hw-mctrl:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Raw MCTRL override for compatibility bring-up.
-
-  ingenic,hw-mcfg-new:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw MCFG_NEW override for compatibility bring-up.
-
-  ingenic,hw-wtime:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw WTIME override for compatibility bring-up.
-
-  ingenic,hw-tas:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw TASH override for compatibility bring-up.
-
-  ingenic,hw-lcdc-cfg:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw LCD_CFG override for compatibility bring-up.
-
-  ingenic,hw-lcdc-vat:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw LCD_VAT override for compatibility bring-up.
-
-  ingenic,desc-cpos:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw descriptor CPOS override for compatibility bring-up.
-
-  ingenic,desc-descsize:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw descriptor size override for compatibility bring-up.
-
-  ingenic,desc-cmd-data:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw data descriptor command override.
-
-  ingenic,desc-cmd-command:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw command descriptor command override.
 
   hiby,init-sequence:
     $ref: /schemas/types.yaml#/definitions/uint32-array

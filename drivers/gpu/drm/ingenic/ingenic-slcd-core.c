@@ -224,23 +224,10 @@ struct ingenic_slcd_display {
 	u32 pio_clock;
 	u32 lcd_lpcdr;
 	u32 dma_lpcdr;
-	u32 init_mcfg_new;
-	u32 init_mctrl;
 
-	/* Optional raw hardware overrides from DT. Zero means "compute". */
+	/* Compatibility quirks for the verified R2 II hardware. */
 	u32 hw_mcfg;
 	u32 hw_mctrl;
-	u32 hw_mcfg_new;
-	u32 hw_wtime;
-	u32 hw_tas;
-	u32 hw_lcdc_cfg;
-	u32 hw_lcdc_vat;
-
-	/* Optional descriptor overrides from DT. Zero means "compute". */
-	u32 desc_cpos;
-	u32 desc_descsize;
-	u32 desc_cmd_data;
-	u32 desc_cmd_command;
 
 
 	bool use_pio;
@@ -524,11 +511,12 @@ static inline void ingenic_slcd_set_pio_mode(struct ingenic_slcd_drm *priv)
 	ingenic_slcd_commit_clock(priv);
 
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, JZ_SLCD_MCTRL_NOT_USE_TE|JZ_SLCD_MCTRL_GATE_MASK, JZ_SLCD_MCTRL_NOT_USE_TE);
-	regmap_update_bits(priv->map, JZ_REG_SLCD_MCFG_NEW, JZ_SLCD_MCFGNEW_DTIMES_MASK | JZ_SLCD_MCFGNEW_FMT_CONV, JZ_SLCD_MCFGNEW_DTIMES_1);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCFG_NEW,
-			   priv->disp.init_mcfg_new, priv->disp.init_mcfg_new);
+			   JZ_SLCD_MCFGNEW_DTIMES_MASK | JZ_SLCD_MCFGNEW_FMT_CONV,
+			   JZ_SLCD_MCFGNEW_DTIMES_1 | JZ_SLCD_MCFGNEW_FMT_CONV);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
-			   priv->disp.init_mctrl, priv->disp.init_mctrl);
+			   JZ_SLCD_MCTRL_DMAMODE | JZ_SLCD_MCTRL_DMATXEN,
+			   JZ_SLCD_MCTRL_DMAMODE | JZ_SLCD_MCTRL_DMATXEN);
 	if (priv->disp.bus_speed_advantage)
 		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 				   JZ_SLCD_MCTRL_FAST_MODE,
@@ -557,8 +545,9 @@ static inline void ingenic_slcd_set_dma_mode(struct ingenic_slcd_drm *priv)
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, JZ_SLCD_MCTRL_NOT_USE_TE,
 		priv->disp.use_te ? 0 : JZ_SLCD_MCTRL_NOT_USE_TE);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCFG_NEW,
-			   priv->disp.init_mcfg_new | JZ_SLCD_MCFGNEW_DTIMES_MASK | JZ_SLCD_MCFGNEW_FMT_CONV, 0);
-	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, priv->disp.init_mctrl, 0);
+			   JZ_SLCD_MCFGNEW_DTIMES_MASK | JZ_SLCD_MCFGNEW_FMT_CONV, 0);
+	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
+			   JZ_SLCD_MCTRL_DMAMODE | JZ_SLCD_MCTRL_DMATXEN, 0);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCFG_NEW, JZ_SLCD_MCFGNEW_DTIMES_MASK | JZ_SLCD_MCFGNEW_FMT_CONV, rt_data->dtimes_dma | JZ_SLCD_MCFGNEW_FMT_CONV);
 
 	priv->rt_data.in_dma_mode = true;
@@ -593,15 +582,10 @@ static void ingenic_slcd_configure_hwdesc(struct ingenic_slcd_drm *priv)
 	u32 write_cmd = 0x2c;
 	u16 sf = disp->sequence_format;
 
-	u32 cpos_dd = disp->desc_cpos;
-	u32 descsize_dd = disp->desc_descsize;
+	u32 cpos_dd = (disp->bpp_vram == 32 ? (5 << 27) : (4 << 27)) | 0x05000000;
+	u32 descsize_dd = 0xff000000 | (disp->width - 1) |
+			  ((disp->height - 1) << 12);
 	u32 len = disp->width * disp->height;
-	u32 write_cmd_value = ingenic_slcd_property_value(priv->dev, "desc-write-cmd");
-
-	if (!cpos_dd)
-		cpos_dd = (disp->bpp_vram == 32 ? (5 << 27) : (4 << 27)) | 0x05000000;
-	if (!descsize_dd)
-		descsize_dd = 0xff000000 | (disp->width - 1) | ((disp->height - 1) << 12);
 
 	// This magic comes from Ingenic folks; NEEDS REVISIT
 	if (priv->disp.bpp_vram == 16)
@@ -622,21 +606,19 @@ static void ingenic_slcd_configure_hwdesc(struct ingenic_slcd_drm *priv)
 		write_cmd = 0x2c2c2c2c;
 	}
 
-	if (write_cmd_value)
-		write_cmd = write_cmd_value;
 	dma_hwdescs->command[0] = write_cmd;
 
 	hd[0].next = dma_hwdesc_addr(priv, 1);
 	hd[0].addr = dma_command_addr(priv, 0);
 	hd[0].id = 0x00da0da2;
-	hd[0].cmd = disp->desc_cmd_command ? : 0x24000001;
+	hd[0].cmd = 0x24000001;
 	hd[0].offsize = 0;
 	hd[0].pagewidth = 0;
 
 	hd[1].next = dma_hwdesc_addr(priv, 2);
 	hd[1].addr = 0;
 	hd[1].id = 0x00da0da0;
-	hd[1].cmd = disp->desc_cmd_data ? : ((1 << 26) | (1 << 30) | len);
+	hd[1].cmd = (1 << 26) | (1 << 30) | len;
 	hd[1].offsize = 0;
 	hd[1].pagewidth = 0;
 	hd[1].cpos = cpos_dd;
@@ -1010,22 +992,10 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	INGENIC_SLCD_U32(pio_clock, "ingenic,pio-clock");
 	INGENIC_SLCD_U32(lcd_lpcdr, "ingenic,lcd-lpcdr");
 	INGENIC_SLCD_U32(dma_lpcdr, "ingenic,dma-lpcdr");
-	INGENIC_SLCD_U32(init_mcfg_new, "ingenic,init-mcfg-new");
-	INGENIC_SLCD_U32(init_mctrl, "ingenic,init-mctrl");
 	INGENIC_SLCD_U32(pio_rotation, "ingenic,pio-rotation");
 
 	INGENIC_SLCD_U32(hw_mcfg, "ingenic,hw-mcfg");
 	INGENIC_SLCD_U32(hw_mctrl, "ingenic,hw-mctrl");
-	INGENIC_SLCD_U32(hw_mcfg_new, "ingenic,hw-mcfg-new");
-	INGENIC_SLCD_U32(hw_wtime, "ingenic,hw-wtime");
-	INGENIC_SLCD_U32(hw_tas, "ingenic,hw-tas");
-	INGENIC_SLCD_U32(hw_lcdc_cfg, "ingenic,hw-lcdc-cfg");
-	INGENIC_SLCD_U32(hw_lcdc_vat, "ingenic,hw-lcdc-vat");
-
-	INGENIC_SLCD_U32(desc_cpos, "ingenic,desc-cpos");
-	INGENIC_SLCD_U32(desc_descsize, "ingenic,desc-descsize");
-	INGENIC_SLCD_U32(desc_cmd_data, "ingenic,desc-cmd-data");
-	INGENIC_SLCD_U32(desc_cmd_command, "ingenic,desc-cmd-command");
 
 	/* Sequence format:
 	 * 0 - (default) no conversion, clipped to bus width;
@@ -1266,17 +1236,10 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	ingenic_slcd_poll_busy(priv);
 	regmap_write(priv->map, JZ_REG_LCD_STATE, 0);
 
-	/* Old-kernel style: write complete register values. DTS raw overrides
-	 * win over computed values, so any board can be described exactly. */
-	cfg = disp->hw_lcdc_cfg;
-	if (!cfg) {
-		cfg = JZ_LCD_CFG_PSM;
-		if (disp->use_te)
-			cfg |= BIT(17);
-	}
-	vat = disp->hw_lcdc_vat;
-	if (!vat)
-		vat = (disp->width << 16) | disp->height;
+	cfg = JZ_LCD_CFG_PSM;
+	if (disp->use_te)
+		cfg |= BIT(17);
+	vat = (disp->width << 16) | disp->height;
 
 	regmap_write(priv->map, JZ_REG_LCD_CFG, cfg);
 	regmap_write(priv->map, JZ_REG_LCD_VAT, vat);
@@ -1295,18 +1258,15 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 		if (disp->dc_command_high) mcfg |= BIT(17);
 		if (disp->clkply_active_rising) mcfg |= BIT(15);
 	}
-	mcfg_new = disp->hw_mcfg_new;
-	if (!mcfg_new) {
-		switch (disp->buswidth) {
-		case 8:  mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_8; break;
-		default: mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_16; break;
-		}
-		mcfg_new |= rt_data->dtimes_dma;
-		if (disp->cs_active_high) mcfg_new |= JZ_SLCD_MCFGNEW_CSPOL;
-		if (disp->wr_active_high) mcfg_new |= JZ_SLCD_MCFGNEW_6800_MD;
-		if (disp->dc_command_high) mcfg_new |= JZ_SLCD_MCFGNEW_RSPOL;
-		if (disp->fmt_conv) mcfg_new |= JZ_SLCD_MCFGNEW_FMT_CONV;
+	switch (disp->buswidth) {
+	case 8:  mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_8; break;
+	default: mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_16; break;
 	}
+	mcfg_new |= rt_data->dtimes_dma;
+	if (disp->cs_active_high) mcfg_new |= JZ_SLCD_MCFGNEW_CSPOL;
+	if (disp->wr_active_high) mcfg_new |= JZ_SLCD_MCFGNEW_6800_MD;
+	if (disp->dc_command_high) mcfg_new |= JZ_SLCD_MCFGNEW_RSPOL;
+	if (disp->fmt_conv) mcfg_new |= JZ_SLCD_MCFGNEW_FMT_CONV;
 	mctrl = disp->hw_mctrl;
 	if (!mctrl) {
 		mctrl = JZ_SLCD_MCTRL_NOT_USE_TE | JZ_SLCD_MCTRL_NEW_MODE;
@@ -1317,8 +1277,8 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	regmap_write(priv->map, JZ_REG_SLCD_MCFG, mcfg);
 	regmap_write(priv->map, JZ_REG_SLCD_MCTRL, mctrl);
 	regmap_write(priv->map, JZ_REG_SLCD_MCFG_NEW, mcfg_new);
-	regmap_write(priv->map, JZ_REG_SLCD_WTIME, disp->hw_wtime);
-	regmap_write(priv->map, JZ_REG_SLCD_TASH, disp->hw_tas);
+	regmap_write(priv->map, JZ_REG_SLCD_WTIME, 0);
+	regmap_write(priv->map, JZ_REG_SLCD_TASH, 0);
 
 	ingenic_slcd_quick_enable(priv);
 	ingenic_slcd_reset_panel(priv);
