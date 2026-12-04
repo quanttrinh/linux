@@ -544,8 +544,6 @@
 	ingenic,reported-fps = <60>;
 	ingenic,bus-max-speed = <20000000>;
 	ingenic,pio-clock = <42857143>;
-	ingenic,hw-mcfg = <0x00001400>;
-	ingenic,hw-mctrl = <0x00000115>;
 	ingenic,pio-rotation = <270>;
 	ingenic,bus-speed-advantage;
 	ingenic,fmt-conv;

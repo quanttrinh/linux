@@ -223,10 +223,6 @@ struct ingenic_slcd_display {
 	u32 bus_max_speed;
 	u32 pio_clock;
 
-	/* Compatibility quirks for the verified R2 II hardware. */
-	u32 hw_mcfg;
-	u32 hw_mctrl;
-
 
 	bool use_pio;
 	u16 pio_rotation;
@@ -973,9 +969,6 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	INGENIC_SLCD_U32(pio_clock, "ingenic,pio-clock");
 	INGENIC_SLCD_U32(pio_rotation, "ingenic,pio-rotation");
 
-	INGENIC_SLCD_U32(hw_mcfg, "ingenic,hw-mcfg");
-	INGENIC_SLCD_U32(hw_mctrl, "ingenic,hw-mctrl");
-
 	/* Sequence format:
 	 * 0 - (default) no conversion, clipped to bus width;
 	 * 1 - 16-bit to 2x8-bit, big endian;
@@ -1226,16 +1219,13 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	regmap_write(priv->map, JZ_REG_LCD_HSYNC, 0);
 	regmap_write(priv->map, JZ_REG_LCD_VSYNC, 0);
 
-	mcfg = disp->hw_mcfg;
-	if (!mcfg) {
-		switch (disp->buswidth) {
-		case 8:  mcfg = JZ_SLCD_MCFG_CWIDTH_8; break;
-		default: mcfg = JZ_SLCD_MCFG_CWIDTH_16_9; break;
-		}
-		if (disp->cs_active_high) mcfg |= BIT(16);
-		if (disp->dc_command_high) mcfg |= BIT(17);
-		if (disp->clkply_active_rising) mcfg |= BIT(15);
+	switch (disp->buswidth) {
+	case 8:  mcfg = JZ_SLCD_MCFG_CWIDTH_8; break;
+	default: mcfg = JZ_SLCD_MCFG_CWIDTH_16_9; break;
 	}
+	if (disp->cs_active_high) mcfg |= BIT(16);
+	if (disp->dc_command_high) mcfg |= BIT(17);
+	if (disp->clkply_active_rising) mcfg |= BIT(15);
 	switch (disp->buswidth) {
 	case 8:  mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_8; break;
 	default: mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_16; break;
@@ -1245,12 +1235,11 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	if (disp->wr_active_high) mcfg_new |= JZ_SLCD_MCFGNEW_6800_MD;
 	if (disp->dc_command_high) mcfg_new |= JZ_SLCD_MCFGNEW_RSPOL;
 	if (disp->fmt_conv) mcfg_new |= JZ_SLCD_MCFGNEW_FMT_CONV;
-	mctrl = disp->hw_mctrl;
-	if (!mctrl) {
-		mctrl = JZ_SLCD_MCTRL_NOT_USE_TE | JZ_SLCD_MCTRL_NEW_MODE;
-		if (disp->bus_speed_advantage) mctrl |= JZ_SLCD_MCTRL_FAST_MODE;
-		if (disp->use_te) mctrl &= ~JZ_SLCD_MCTRL_NOT_USE_TE;
-	}
+	mctrl = JZ_SLCD_MCTRL_NOT_USE_TE | JZ_SLCD_MCTRL_NEW_MODE;
+	if (disp->bus_speed_advantage)
+		mctrl |= JZ_SLCD_MCTRL_FAST_MODE;
+	if (disp->use_te)
+		mctrl &= ~JZ_SLCD_MCTRL_NOT_USE_TE;
 
 	regmap_write(priv->map, JZ_REG_SLCD_MCFG, mcfg);
 	regmap_write(priv->map, JZ_REG_SLCD_MCTRL, mctrl);

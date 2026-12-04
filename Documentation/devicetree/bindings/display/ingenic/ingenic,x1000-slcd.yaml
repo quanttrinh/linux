@@ -136,14 +136,6 @@ properties:
     type: boolean
     description: Command/data polarity is active high.
 
-  ingenic,hw-mcfg:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw MCFG override for compatibility bring-up.
-
-  ingenic,hw-mctrl:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: Raw MCTRL override for compatibility bring-up.
-
   hiby,init-sequence:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     maxItems: 8192
