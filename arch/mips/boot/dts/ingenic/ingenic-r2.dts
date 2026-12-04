@@ -546,20 +546,6 @@
 	desc-descsize = <0xFF1671DF>;
 	desc-cmd-data = <0x4402A300>;
 	desc-cmd-command = <0x24000001>;
-	/* Board-specific pre-DMA hook (our own dma_transfer_begin).
-	 * Uncomment/segment as needed; type 1=command, 2=data, 3=delay ms.
-	 * dma-ready-gpios can name a TE/busy line to wait on before each frame.
-	 */
-	/* E1 control: preparation identical to the working PIO path. */
-	dma-pre-sequence = /bits/ 16 <
-		1 0xbc00 2 0x0400 1 0xbd00 2 0x0000
-		1 0x2a00 2 0x0000 2 0x01df
-		1 0xbc00 2 0x0400 1 0xbd00 2 0x0000
-		1 0x2b00 2 0x0000 2 0x0167
-		1 0x2c2c
-	>;
-	dma-ready-timeout-ms = <100>;
-	dma-ready-active-high = <1>;
 	/* TE-synchronised submission is deferred until the base DMA
 	 * transaction is proven on the panel. */
 	use-te-irq = <0>;

@@ -234,15 +234,9 @@ struct ingenic_slcd_display {
 	bool send_write_cmd;
 	bool full_init;
 
-	/* DT-driven pre-DMA hook (our own dma_transfer_begin equivalent). */
-	u16 *dma_pre_sequence;
-	struct gpio_desc *dma_ready_gpio;
-	bool dma_ready_active_high;
 	bool use_te_irq;
 	bool use_pio;
 	u16 pio_rotation;
-	u32 dma_ready_timeout_ms;
-	u32 dma_pre_delay_us;
 	bool clkply_active_rising;
 	bool fmt_conv;
 	u8 sequence_format;
@@ -314,6 +308,10 @@ struct ingenic_slcd_drm {
 	/* DMA source: same rotated word order that PIO emits. */
 	void *dma_src_cpu;
 	dma_addr_t dma_src_dma;
+
+	/* Scratch tile for the cache-blocked transpose (kept off the stack). */
+	u32 (*transpose_tile)[R2DRM_TRANSPOSE_TILE];
+
 	struct mutex tx_lock;
 
 	/* Persistent GEM mappings, keyed by framebuffer. */
@@ -615,7 +613,7 @@ static void r2drm_configure_hwdesc(struct ingenic_slcd_drm *priv)
 		write_cmd = disp->write_sequence[1];
 
 	if (sf == 1) {
-		write_cmd = be16_to_cpu(write_cmd);
+		write_cmd = (u16)be16_to_cpu((__force __be16)(u16)write_cmd);
 		hd[0].cpos = 2;
 	} else if (sf == 2) {
 		hd[0].cpos = 2;
@@ -777,13 +775,14 @@ static void r2drm_update_panel_window(struct ingenic_slcd_drm *priv, bool rotate
 }
 
 static inline void r2drm_dma_cont(struct ingenic_slcd_drm *priv) {
+	u32 mask = JZ_SLCD_MCTRL_DMAMODE|JZ_SLCD_MCTRL_DMATXEN|JZ_SLCD_MCTRL_DMASTART;
+	u32 val = JZ_SLCD_MCTRL_DMATXEN|JZ_SLCD_MCTRL_DMASTART;
+
 	if (priv->rt_data.dma_running)
 		return;
 	// Set DMAMODE to 0 (continually transfer data)
 	// Set DMASTART to 1
 	// Set DMATXEN to 1
-	u32 mask = JZ_SLCD_MCTRL_DMAMODE|JZ_SLCD_MCTRL_DMATXEN|JZ_SLCD_MCTRL_DMASTART;
-	u32 val = JZ_SLCD_MCTRL_DMATXEN|JZ_SLCD_MCTRL_DMASTART;
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, mask, val);
 	priv->rt_data.dma_running = true;
 }
@@ -799,53 +798,6 @@ static inline void r2drm_dma_pause(struct ingenic_slcd_drm *priv) {
 	priv->rt_data.dma_running = false;
 }
 
-/* Equivalent of the old kernel's board-specific dma_transfer_begin hook.
- * Everything it does is described in the device tree so it can be tuned
- * without rebuilding the driver. */
-static void r2drm_dma_pre_hook(struct ingenic_slcd_drm *priv)
-{
-	struct ingenic_slcd_display *disp = &priv->disp;
-	u16 type, value;
-
-	if (disp->dma_pre_sequence) {
-		for (unsigned i = 0; ; i++) {
-			value = disp->dma_pre_sequence[i];
-			if (i % 2) {
-				switch (type) {
-				case 1:
-					r2drm_pio_write_command(priv, value);
-					break;
-				case 2:
-					r2drm_pio_write_data(priv, value);
-					break;
-				case 3:
-					msleep(value);
-					break;
-				}
-			} else {
-				type = value;
-				if (!type)
-					break;
-			}
-		}
-		r2drm_poll_busy(priv);
-	}
-
-	if (disp->dma_pre_delay_us)
-		usleep_range(disp->dma_pre_delay_us, disp->dma_pre_delay_us + 10);
-
-	if (disp->dma_ready_gpio) {
-		unsigned long timeout = jiffies +
-			msecs_to_jiffies(disp->dma_ready_timeout_ms ? : 100);
-		while (time_before(jiffies, timeout)) {
-			int v = gpiod_get_value_cansleep(disp->dma_ready_gpio);
-			if (v == disp->dma_ready_active_high)
-				return;
-			usleep_range(100, 200);
-		}
-		dev_warn(priv->dev, "dma-ready GPIO timeout\n");
-	}
-}
 
 /*
  * Full-frame transaction modelled on the Rockbox X1000 LCD driver, which is
@@ -1294,15 +1246,7 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 	disp->clkply_active_rising = r2drm_property_value(dev, "clkply-active-rising");
 	disp->fmt_conv = r2drm_property_value(dev, "fmt-conv");
 
-	r2drm_property_array_value(dev, "dma-pre-sequence", &disp->dma_pre_sequence, NULL);
-	disp->dma_ready_timeout_ms = r2drm_property_value(dev, "dma-ready-timeout-ms");
-	disp->dma_ready_active_high = r2drm_property_value(dev, "dma-ready-active-high");
-	disp->dma_pre_delay_us = r2drm_property_value(dev, "dma-pre-delay-us");
 	disp->use_te_irq = r2drm_property_value(dev, "use-te-irq");
-	disp->dma_ready_gpio = devm_gpiod_get_optional(dev, "dma-ready", GPIOD_IN);
-	if (IS_ERR(disp->dma_ready_gpio))
-		return dev_err_probe(dev, PTR_ERR(disp->dma_ready_gpio),
-				     "Failed to get dma-ready GPIO\n");
 
 	// Sequence format:
 	// 0 - (Default) No conversion, clipped to bus width. e.g. 0x2c -> 0x2c
@@ -1573,7 +1517,7 @@ static int r2drm_pio_fill(struct ingenic_slcd_drm *priv, u32 color)
 static int r2drm_pio_frame(struct ingenic_slcd_drm *priv)
 {
 	const u32 *src = priv->frame_cpu;
-	unsigned i, n = (unsigned)priv->disp.width * priv->disp.height;
+	unsigned i;
 	int ret = 0;
 
 	mutex_lock(&priv->tx_lock);
@@ -2215,7 +2159,6 @@ r2drm_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct drm_device *dev = crtc->dev;
 	struct ingenic_slcd_drm *priv = drm_device_get_priv(dev);
 	struct ingenic_slcd_runtime_data *rt_data = &priv->rt_data;
-	struct drm_framebuffer *fb = plane_state->fb;
 	struct drm_display_mode *mode = &crtc_state->mode;
 
 	dma_addr_t dst = 0;
@@ -2368,7 +2311,8 @@ static int r2drm_fb_cache_get(struct ingenic_slcd_drm *priv,
 static void r2drm_transpose_rect(const u32 *src, unsigned pitch_px, u32 *dst,
 				 unsigned W, unsigned H,
 				 unsigned x1, unsigned y1,
-				 unsigned x2, unsigned y2)
+				 unsigned x2, unsigned y2,
+				 u32 (*tile)[R2DRM_TRANSPOSE_TILE])
 {
 	unsigned ox0, ox, oy, oy0;
 
@@ -2377,7 +2321,6 @@ static void r2drm_transpose_rect(const u32 *src, unsigned pitch_px, u32 *dst,
 
 		for (oy0 = y1; oy0 < y2; oy0 += R2DRM_TRANSPOSE_TILE) {
 			unsigned oy1 = min(oy0 + R2DRM_TRANSPOSE_TILE, y2);
-			u32 tile[R2DRM_TRANSPOSE_TILE][R2DRM_TRANSPOSE_TILE];
 
 			for (oy = oy0; oy < oy1; oy++) {
 				const u32 *row = src + (size_t)oy * pitch_px + ox0;
@@ -2552,7 +2495,8 @@ static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 				priv->frame_size, DMA_TO_DEVICE);
 
 	if (!rects || !nrects) {
-		r2drm_transpose_rect(src, pitch_px, dst, W, H, 0, 0, W, H);
+		r2drm_transpose_rect(src, pitch_px, dst, W, H, 0, 0, W, H,
+				     priv->transpose_tile);
 	} else {
 		for (i = 0; i < nrects; i++) {
 			unsigned x1 = clamp_t(unsigned, rects[i].x1, 0, W);
@@ -2562,7 +2506,8 @@ static int r2drm_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 
 			if (x2 > x1 && y2 > y1)
 				r2drm_transpose_rect(src, pitch_px, dst, W, H,
-						     x1, y1, x2, y2);
+						     x1, y1, x2, y2,
+						     priv->transpose_tile);
 		}
 	}
 
@@ -2925,8 +2870,12 @@ static int r2drm_bind(struct device *dev)
 			return dev_err_probe(dev, PTR_ERR(vcc), "Failed to get vcc supply\n");
 		if (IS_ERR(vddio))
 			return dev_err_probe(dev, PTR_ERR(vddio), "Failed to get vddio supply\n");
-		regulator_enable(vcc);
-		regulator_enable(vddio);
+		ret = regulator_enable(vcc);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to enable vcc\n");
+		ret = regulator_enable(vddio);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to enable vddio\n");
 	}
 
 	priv->clk_lcd = devm_clk_get(dev, "lcd");
@@ -3042,6 +2991,14 @@ static int r2drm_bind(struct device *dev)
 	ret = devm_add_action_or_reset(dev, r2drm_release_dma_src, priv);
 	if (ret)
 		return ret;
+	priv->transpose_tile = devm_kcalloc(dev,
+					    R2DRM_TRANSPOSE_TILE *
+					    R2DRM_TRANSPOSE_TILE,
+					    sizeof(u32), GFP_KERNEL);
+	if (!priv->transpose_tile) {
+		dev_err(dev, "Failed to allocate transpose tile\n");
+		return -ENOMEM;
+	}
 	ret = devm_add_action_or_reset(dev, r2drm_release_fb_cache, priv);
 	if (ret)
 		return ret;
@@ -3191,7 +3148,7 @@ static int __maybe_unused r2drm_resume(struct device *dev)
 static SIMPLE_DEV_PM_OPS(r2drm_pm_ops, r2drm_suspend, r2drm_resume);
 
 static const struct of_device_id r2drm_of_match[] = {
-	{ .compatible = "ingenic,x1000-slcd", .data = NULL },
+	{ .compatible = "ingenic,x1000-slcd" },
 	{ /* sentinel */ },
 };
 MODULE_DEVICE_TABLE(of, r2drm_of_match);
