@@ -86,6 +86,8 @@
 #include <linux/mutex.h>
 #include <linux/timer.h>
 #include <linux/jiffies.h>
+#include <linux/math64.h>
+#include <linux/spinlock.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -166,10 +168,10 @@ struct ingenic_slcd_runtime_data {
 	struct timer_list idle_timer;
 	struct drm_rect old_rect;
 
-	u32 stat_frames;
-	u32 stat_prepare_us;
-	u32 stat_tx_us;
-	u32 stat_total_us;
+	u64 stat_frames;
+	u64 stat_prepare_us;
+	u64 stat_tx_us;
+	u64 stat_total_us;
 	u32 stat_last_prepare_us;
 	u32 stat_last_tx_us;
 	u32 stat_last_total_us;
@@ -181,18 +183,19 @@ struct ingenic_slcd_runtime_data {
 
 	/* Completion observer: 0 = legacy BUSY/DMASTART, 1 = + new EOF. */
 	int completion_mode;
-	u32 stat_eof_ok;
-	u32 stat_eof_timeouts;
-	u32 stat_eof_early;
+	u64 stat_eof_ok;
+	u64 stat_eof_timeouts;
+	u64 stat_eof_early;
 	u32 stat_eof_us;
 	u32 stat_damage_clips;
 	u32 stat_damage_rects;
 	u32 stat_damage_area;
 	u32 stat_damage_mode;
-	u32 stat_noop;
-	u32 stat_cache_hits;
-	u32 stat_cache_misses;
-	u32 stat_cache_evict;
+	u64 stat_noop;
+	u64 stat_cache_hits;
+	u64 stat_cache_misses;
+	u64 stat_cache_evict;
+	spinlock_t stat_lock;
 	bool idle_gate;
 	bool display_asleep;
 };
@@ -396,9 +399,14 @@ static inline int r2drm_poll_busy_timeout(struct ingenic_slcd_drm *priv)
 					1, 200 * USEC_PER_MSEC);
 }
 
-static inline void r2drm_poll_busy(struct ingenic_slcd_drm *priv)
+static inline int r2drm_poll_busy(struct ingenic_slcd_drm *priv)
 {
-	r2drm_poll_busy_timeout(priv);
+	int ret = r2drm_poll_busy_timeout(priv);
+
+	if (ret)
+		dev_warn_ratelimited(priv->dev,
+				     "SLCD busy wait timed out\n");
+	return ret;
 }
 
 static inline int r2drm_wait_start_clear(struct ingenic_slcd_drm *priv)
@@ -486,19 +494,37 @@ static inline void r2drm_pio_write_data32(struct ingenic_slcd_drm *priv, u32 dat
 
 /* Hot path: direct MMIO with a tight FIFO-busy check. regmap plus the
  * poll helper's sleep dominated the per-pixel cost. */
-static inline void r2drm_pio_write_data_fast(struct ingenic_slcd_drm *priv,
-					     u32 dat)
+static inline int r2drm_pio_write_data_fast(struct ingenic_slcd_drm *priv,
+					    u32 dat)
 {
-	while (readl(priv->base + JZ_REG_SLCD_MSTATE) & JZ_SLCD_MSTATE_BUSY)
+	unsigned int timeout = 1000000;
+
+	while (readl(priv->base + JZ_REG_SLCD_MSTATE) & JZ_SLCD_MSTATE_BUSY) {
+		if (!--timeout)
+			return -ETIMEDOUT;
 		cpu_relax();
+	}
 	writel(dat, priv->base + JZ_REG_SLCD_MDATA);
+	return 0;
+}
+
+static inline void r2drm_set_clock_rate(struct ingenic_slcd_drm *priv,
+					unsigned long rate, const char *what)
+{
+	int ret = clk_set_rate(priv->clk_lcd, rate);
+
+	if (ret)
+		dev_warn_ratelimited(priv->dev,
+				     "failed to set %s clock: %d\n", what, ret);
 }
 
 static inline void r2drm_set_pio_mode(struct ingenic_slcd_drm *priv)
 {
 	// Reduce clock speed when PIO mode
 	// See the comments in r2drm_configure_hardware() for reason
-	clk_set_rate(priv->clk_lcd, priv->disp.pio_clock ? priv->disp.pio_clock : 4687500);
+	r2drm_set_clock_rate(priv,
+			     priv->disp.pio_clock ? priv->disp.pio_clock : 4687500,
+			     "PIO");
 	r2drm_commit_clock(priv);
 
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, JZ_SLCD_MCTRL_NOT_USE_TE|JZ_SLCD_MCTRL_GATE_MASK, JZ_SLCD_MCTRL_NOT_USE_TE);
@@ -526,7 +552,7 @@ static inline void r2drm_set_dma_mode(struct ingenic_slcd_drm *priv)
 
 	// Peripheral clock speed is double of bus speed
 	// See X1000_PM.pdf p.87
-	clk_set_rate(priv->clk_lcd, priv->disp.bus_max_speed * 2);
+	r2drm_set_clock_rate(priv, priv->disp.bus_max_speed * 2, "DMA");
 	if (priv->disp.dma_lpcdr && priv->cgu)
 		writel(priv->disp.dma_lpcdr, priv->cgu + 0x64);
 	else
@@ -668,7 +694,10 @@ static void r2drm_update_panel_window(struct ingenic_slcd_drm *priv, bool rotate
 	// I hear ya, no VLAs!
 	// Let's kmalloc() for this less-than-50-bytes array! 🤡
 	seq = kmalloc((stpl_len + 2) * sizeof(u16), GFP_KERNEL);
-	BUG_ON(!seq);
+	if (!seq) {
+		dev_err(priv->dev, "panel window sequence allocation failed\n");
+		return;
+	}
 
 	seq[stpl_len] = 0;
 	seq[stpl_len+1] = 0;
@@ -883,6 +912,7 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
 	u32 mctrl, state;
 	u64 t_start = 0;
+	unsigned long stat_flags;
 	int ret;
 
 	mutex_lock(&priv->tx_lock);
@@ -946,8 +976,11 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	/* A stale EOF means the pre-start clear did not latch; the poll
 	 * below would then return immediately and prove nothing. */
 	regmap_read(priv->map, JZ_REG_LCD_STATE, &state);
-	if (state & JZ_LCD_STATE_EOF_IRQ)
+	if (state & JZ_LCD_STATE_EOF_IRQ) {
+		spin_lock_irqsave(&rt->stat_lock, stat_flags);
 		rt->stat_eof_early++;
+		spin_unlock_irqrestore(&rt->stat_lock, stat_flags);
+	}
 
 	/* 5. Wait for the frame and its bus traffic to drain. */
 	ret = r2drm_wait_start_clear(priv);
@@ -961,13 +994,18 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	if (rt->completion_mode) {
 		ret = r2drm_wait_eof(priv);
 		if (ret) {
+			spin_lock_irqsave(&rt->stat_lock, stat_flags);
 			rt->stat_eof_timeouts++;
+			spin_unlock_irqrestore(&rt->stat_lock, stat_flags);
 			dev_warn_once(priv->dev,
 				      "tx: pixel EOF timeout, falling back to drain\n");
 		} else {
+			u32 eof_us = (u32)(ktime_get_ns() - t_start) / 1000;
+
+			spin_lock_irqsave(&rt->stat_lock, stat_flags);
 			rt->stat_eof_ok++;
-			rt->stat_eof_us =
-				(u32)(ktime_get_ns() - t_start) / 1000;
+			rt->stat_eof_us = eof_us;
+			spin_unlock_irqrestore(&rt->stat_lock, stat_flags);
 		}
 	}
 
@@ -1001,9 +1039,9 @@ out_stop:
 	return ret;
 }
 
-static inline void r2drm_dma_once(struct ingenic_slcd_drm *priv)
+static inline int r2drm_dma_once(struct ingenic_slcd_drm *priv)
 {
-	r2drm_run_transaction(priv);
+	return r2drm_run_transaction(priv);
 }
 
 static irqreturn_t r2drm_te_irq_handler(int irq, void *data)
@@ -1400,8 +1438,9 @@ static int r2drm_configure_hardware(struct ingenic_slcd_drm *priv)
 		return 0;
 	}
 
-	clk_set_rate(priv->clk_lcd,
-		     disp->pio_clock ? disp->pio_clock : 4687500);
+	r2drm_set_clock_rate(priv,
+			     disp->pio_clock ? disp->pio_clock : 4687500,
+			     "init");
 	r2drm_commit_clock(priv);
 
 	r2drm_quick_disable(priv);
@@ -1503,7 +1542,7 @@ static int r2drm_pio_fill(struct ingenic_slcd_drm *priv, u32 color)
 {
 	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
 	unsigned i;
-	int ret;
+	int ret = 0;
 
 	mutex_lock(&priv->tx_lock);
 
@@ -1517,9 +1556,14 @@ static int r2drm_pio_fill(struct ingenic_slcd_drm *priv, u32 color)
 	r2drm_set_pio_mode(priv);
 	r2drm_pio_set_window(priv);
 	r2drm_pio_write_command(priv, 0x2c2c);
-	for (i = 0; i < (unsigned)priv->disp.width * priv->disp.height; i++)
-		r2drm_pio_write_data_fast(priv, color & 0x00ffffff);
-	ret = r2drm_poll_busy_timeout(priv);
+	for (i = 0; i < (unsigned)priv->disp.width * priv->disp.height; i++) {
+		if (r2drm_pio_write_data_fast(priv, color & 0x00ffffff)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+	}
+	if (!ret)
+		ret = r2drm_poll_busy_timeout(priv);
 
 	mutex_unlock(&priv->tx_lock);
 	return ret;
@@ -1530,7 +1574,7 @@ static int r2drm_pio_frame(struct ingenic_slcd_drm *priv)
 {
 	const u32 *src = priv->frame_cpu;
 	unsigned i, n = (unsigned)priv->disp.width * priv->disp.height;
-	int ret;
+	int ret = 0;
 
 	mutex_lock(&priv->tx_lock);
 
@@ -1576,10 +1620,15 @@ static int r2drm_pio_frame(struct ingenic_slcd_drm *priv)
 				break;
 			}
 			p = src[sy * W + sx];
-			r2drm_pio_write_data_fast(priv, p & 0x00ffffff);
+			if (r2drm_pio_write_data_fast(priv,
+						      p & 0x00ffffff)) {
+				ret = -ETIMEDOUT;
+				break;
+			}
 		}
 	}
-	ret = r2drm_poll_busy_timeout(priv);
+	if (!ret)
+		ret = r2drm_poll_busy_timeout(priv);
 
 	mutex_unlock(&priv->tx_lock);
 	return ret;
@@ -1764,61 +1813,92 @@ static ssize_t r2drm_sysfs_show_tx_stats(struct device *dev,
 {
 	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
 	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
-	u32 n = rt->stat_frames ? rt->stat_frames : 1;
+	unsigned long flags;
+	u64 frames, prep_total, tx_total, total_total, n;
+	u64 eof_ok, eof_timeouts, eof_early, noop;
+	u64 cache_hits, cache_misses, cache_evict;
+	u32 last_prepare, last_tx, last_total;
+	u32 prep_vmap, prep_loop, prep_sync, eof_us;
+	u32 damage_clips, damage_rects, damage_area, damage_mode;
+	int completion_mode, panel_sync, idle_gate, display_asleep;
+
+	spin_lock_irqsave(&rt->stat_lock, flags);
+	frames = rt->stat_frames;
+	prep_total = rt->stat_prepare_us;
+	tx_total = rt->stat_tx_us;
+	total_total = rt->stat_total_us;
+	last_prepare = rt->stat_last_prepare_us;
+	last_tx = rt->stat_last_tx_us;
+	last_total = rt->stat_last_total_us;
+	prep_vmap = rt->stat_prep_vmap_us;
+	prep_loop = rt->stat_prep_loop_us;
+	prep_sync = rt->stat_prep_sync_us;
+	completion_mode = rt->completion_mode;
+	eof_ok = rt->stat_eof_ok;
+	eof_timeouts = rt->stat_eof_timeouts;
+	eof_early = rt->stat_eof_early;
+	eof_us = rt->stat_eof_us;
+	panel_sync = rt->panel_sync;
+	damage_clips = rt->stat_damage_clips;
+	damage_rects = rt->stat_damage_rects;
+	damage_area = rt->stat_damage_area;
+	damage_mode = rt->stat_damage_mode;
+	noop = rt->stat_noop;
+	idle_gate = rt->idle_gate;
+	cache_hits = rt->stat_cache_hits;
+	cache_misses = rt->stat_cache_misses;
+	cache_evict = rt->stat_cache_evict;
+	display_asleep = rt->display_asleep;
+	spin_unlock_irqrestore(&rt->stat_lock, flags);
+
+	n = frames ? frames : 1;
 
 	return sprintf(buf,
-		"frames=%u\n"
+		"frames=%llu\n"
 		"last_prepare_us=%u\n"
 		"last_tx_us=%u\n"
 		"last_total_us=%u\n"
-		"avg_prepare_us=%u\n"
-		"avg_tx_us=%u\n"
-		"avg_total_us=%u\n"
+		"avg_prepare_us=%llu\n"
+		"avg_tx_us=%llu\n"
+		"avg_total_us=%llu\n"
 		"prep_vmap_us=%u\n"
 		"prep_loop_us=%u\n"
 		"prep_sync_us=%u\n"
 		"completion_mode=%d\n"
-		"eof_ok=%u\n"
-		"eof_timeouts=%u\n"
-		"eof_early=%u\n"
+		"eof_ok=%llu\n"
+		"eof_timeouts=%llu\n"
+		"eof_early=%llu\n"
 		"eof_us=%u\n"
 		"panel_sync=%d\n"
 		"damage_clips=%u\n"
 		"damage_rects=%u\n"
 		"damage_area=%u\n"
 		"damage_mode=%u\n"
-		"noop=%u\n"
+		"noop=%llu\n"
 		"idle_gate=%d\n"
-		"cache_hits=%u\n"
-		"cache_misses=%u\n"
-		"cache_evict=%u\n"
+		"cache_hits=%llu\n"
+		"cache_misses=%llu\n"
+		"cache_evict=%llu\n"
 		"display_asleep=%d\n",
-		rt->stat_frames,
-		rt->stat_last_prepare_us,
-		rt->stat_last_tx_us,
-		rt->stat_last_total_us,
-		rt->stat_prepare_us / n,
-		rt->stat_tx_us / n,
-		rt->stat_total_us / n,
-		rt->stat_prep_vmap_us,
-		rt->stat_prep_loop_us,
-		rt->stat_prep_sync_us,
-		rt->completion_mode,
-		rt->stat_eof_ok,
-		rt->stat_eof_timeouts,
-		rt->stat_eof_early,
-		rt->stat_eof_us,
-		rt->panel_sync,
-		rt->stat_damage_clips,
-		rt->stat_damage_rects,
-		rt->stat_damage_area,
-		rt->stat_damage_mode,
-		rt->stat_noop,
-		rt->idle_gate,
-		rt->stat_cache_hits,
-		rt->stat_cache_misses,
-		rt->stat_cache_evict,
-		rt->display_asleep);
+		(unsigned long long)frames,
+		last_prepare, last_tx, last_total,
+		(unsigned long long)div_u64(prep_total, n),
+		(unsigned long long)div_u64(tx_total, n),
+		(unsigned long long)div_u64(total_total, n),
+		prep_vmap, prep_loop, prep_sync,
+		completion_mode,
+		(unsigned long long)eof_ok,
+		(unsigned long long)eof_timeouts,
+		(unsigned long long)eof_early,
+		eof_us,
+		panel_sync,
+		damage_clips, damage_rects, damage_area, damage_mode,
+		(unsigned long long)noop,
+		idle_gate,
+		(unsigned long long)cache_hits,
+		(unsigned long long)cache_misses,
+		(unsigned long long)cache_evict,
+		display_asleep);
 }
 
 static ssize_t r2drm_sysfs_show_completion_mode(struct device *dev,
@@ -2242,12 +2322,16 @@ static int r2drm_fb_cache_get(struct ingenic_slcd_drm *priv,
 	for (i = 0; i < R2DRM_FB_CACHE_MAX; i++) {
 		if (priv->fb_cache[i].fb == fb) {
 			priv->fb_cache[i].stamp = ++priv->fb_cache_stamp;
+			spin_lock(&priv->rt_data.stat_lock);
 			priv->rt_data.stat_cache_hits++;
+			spin_unlock(&priv->rt_data.stat_lock);
 			*out = &priv->fb_cache[i];
 			return 0;
 		}
 	}
+	spin_lock(&priv->rt_data.stat_lock);
 	priv->rt_data.stat_cache_misses++;
+	spin_unlock(&priv->rt_data.stat_lock);
 
 	for (i = 0; i < R2DRM_FB_CACHE_MAX; i++) {
 		if (!priv->fb_cache[i].fb) {
@@ -2259,7 +2343,9 @@ static int r2drm_fb_cache_get(struct ingenic_slcd_drm *priv,
 	}
 
 	if (slot->fb) {
+		spin_lock(&priv->rt_data.stat_lock);
 		priv->rt_data.stat_cache_evict++;
+		spin_unlock(&priv->rt_data.stat_lock);
 		drm_gem_fb_vunmap(slot->fb, slot->map);
 		drm_framebuffer_put(slot->fb);
 		memset(slot, 0, sizeof(*slot));
@@ -2519,6 +2605,8 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 			const struct drm_rect *dmg;
 			unsigned int nrects = 0;
 			bool no_damage = false;
+			u32 prep_us, tx_us, tot_us;
+			unsigned long stat_flags;
 			u64 t0, t1, t2, t3;
 
 			if (!rt_data->preserve_switched) {
@@ -2549,7 +2637,9 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 				} else if (no_damage && rt_data->panel_sync) {
 					/* No visible change and the panel already
 					 * shows the shadow: nothing to send. */
+					spin_lock(&rt_data->stat_lock);
 					rt_data->stat_noop++;
+					spin_unlock(&rt_data->stat_lock);
 					r2drm_process_crtc_vblank_event(crtc);
 					return;
 				} else {
@@ -2586,13 +2676,18 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 			r2drm_process_crtc_vblank_event(crtc);
 			t3 = ktime_get_ns();
 
+			prep_us = (u32)(t1 - t0) / 1000;
+			tx_us = (u32)(t2 - t1) / 1000;
+			tot_us = (u32)(t3 - t0) / 1000;
+			spin_lock_irqsave(&rt_data->stat_lock, stat_flags);
 			rt_data->stat_frames++;
-			rt_data->stat_prepare_us += (u32)(t1 - t0) / 1000;
-			rt_data->stat_tx_us += (u32)(t2 - t1) / 1000;
-			rt_data->stat_total_us += (u32)(t3 - t0) / 1000;
-			rt_data->stat_last_prepare_us = (u32)(t1 - t0) / 1000;
-			rt_data->stat_last_tx_us = (u32)(t2 - t1) / 1000;
-			rt_data->stat_last_total_us = (u32)(t3 - t0) / 1000;
+			rt_data->stat_prepare_us += prep_us;
+			rt_data->stat_tx_us += tx_us;
+			rt_data->stat_total_us += tot_us;
+			rt_data->stat_last_prepare_us = prep_us;
+			rt_data->stat_last_tx_us = tx_us;
+			rt_data->stat_last_total_us = tot_us;
+			spin_unlock_irqrestore(&rt_data->stat_lock, stat_flags);
 			return;
 		}
 
@@ -2611,12 +2706,24 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 			}
 			if (priv->disp.use_pio) {
 				r2drm_update_hwdesc_fb_phys(priv, dst);
-				r2drm_pio_frame(priv);
+				if (r2drm_pio_frame(priv)) {
+					rt_data->panel_sync = false;
+					dev_warn_ratelimited(priv->dev,
+							     "pio frame failed\n");
+				} else {
+					rt_data->panel_sync = true;
+				}
 			} else {
 				if (!r2drm_prepare_dma_source(priv)) {
 					r2drm_update_hwdesc_fb_phys(priv,
 							    priv->dma_src_dma);
-					r2drm_run_transaction(priv);
+					if (r2drm_run_transaction(priv)) {
+						rt_data->panel_sync = false;
+						dev_warn_ratelimited(priv->dev,
+								     "tx: frame not synchronized\n");
+					} else {
+						rt_data->panel_sync = true;
+					}
 				}
 			}
 			/* Completion is published only after the transfer has
@@ -2645,7 +2752,12 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 		x1000_slcdc_debug(priv->dev, "display updated\n");
 	}
 
-	r2drm_run_transaction(priv);
+	if (r2drm_run_transaction(priv)) {
+		rt_data->panel_sync = false;
+		dev_warn_ratelimited(priv->dev, "tx: frame not synchronized\n");
+	} else {
+		rt_data->panel_sync = true;
+	}
 	r2drm_process_crtc_vblank_event(crtc);
 
 	mod_timer(&rt_data->idle_timer, jiffies + msecs_to_jiffies(100));
@@ -2883,6 +2995,7 @@ static int r2drm_bind(struct device *dev)
 
 	mutex_init(&priv->tx_lock);
 	mutex_init(&priv->fb_cache_lock);
+	spin_lock_init(&priv->rt_data.stat_lock);
 	priv->rt_data.completion_mode = 1;
 	priv->rt_data.idle_gate = true;
 
