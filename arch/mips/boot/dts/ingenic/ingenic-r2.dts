@@ -532,7 +532,6 @@
 &slcd {
 	compatible = "hiby,r2ii", "ingenic,x1000-slcd";
 	status = "okay";
-	ingenic,cgu = <&cgu>;
 	assigned-clocks = <&cgu X1000_CLK_LCD>;
 	assigned-clock-parents = <&cgu X1000_CLK_MPLL>;
 	assigned-clock-rates = <42857143>;
@@ -543,10 +542,8 @@
 	ingenic,bpp-vram = <32>;
 	ingenic,bpp-panel = <16>;
 	ingenic,reported-fps = <60>;
-	ingenic,bus-max-speed = <21428571>;
+	ingenic,bus-max-speed = <20000000>;
 	ingenic,pio-clock = <42857143>;
-	ingenic,lcd-lpcdr = <0x9000000d>;
-	ingenic,dma-lpcdr = <0x8000000e>;
 	ingenic,hw-mcfg = <0x00001400>;
 	ingenic,hw-mctrl = <0x00000115>;
 	ingenic,pio-rotation = <270>;

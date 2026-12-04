@@ -40,10 +40,6 @@ properties:
     items:
       - const: lcd
 
-  ingenic,cgu:
-    $ref: /schemas/types.yaml#/definitions/phandle
-    description: Ingenic CGU node used for the LCD clock divider.
-
   vcc-supply:
     description: Display assembly VCC supply.
 
@@ -91,14 +87,6 @@ properties:
   ingenic,pio-clock:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: PIO clock in Hz used during panel sequences.
-
-  ingenic,lcd-lpcdr:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: LCD clock divider register value.
-
-  ingenic,dma-lpcdr:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    description: DMA clock divider register value.
 
   ingenic,pio-rotation:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -215,7 +203,6 @@ examples:
         interrupts = <31>;
         clocks = <&cgu 15>;
         clock-names = "lcd";
-        ingenic,cgu = <&cgu>;
 
         ingenic,width = <480>;
         ingenic,height = <360>;

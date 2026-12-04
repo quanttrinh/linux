@@ -222,8 +222,6 @@ struct ingenic_slcd_display {
 
 	u32 bus_max_speed;
 	u32 pio_clock;
-	u32 lcd_lpcdr;
-	u32 dma_lpcdr;
 
 	/* Compatibility quirks for the verified R2 II hardware. */
 	u32 hw_mcfg;
@@ -279,7 +277,6 @@ struct ingenic_slcd_drm {
 	struct regmap *map;
 	void __iomem *base;
 	struct clk *clk_lcd;
-	void __iomem *cgu;
 
 	struct ingenic_dma_hwdescs *dma_hwdescs;
 	dma_addr_t dma_hwdescs_phys;
@@ -401,17 +398,6 @@ static inline int ingenic_slcd_wait_start_clear(struct ingenic_slcd_drm *priv)
 					100, 500 * USEC_PER_MSEC);
 }
 
-static inline void ingenic_slcd_commit_clock(struct ingenic_slcd_drm *priv)
-{
-	/* LPCDR.CE must be cleared to latch the new divider. */
-	if (!priv->cgu)
-		return;
-	if (priv->disp.lcd_lpcdr)
-		writel(priv->disp.lcd_lpcdr, priv->cgu + 0x64);
-	else
-		writel(readl(priv->cgu + 0x64) & ~BIT(28), priv->cgu + 0x64);
-}
-
 static inline void ingenic_slcd_poll_disable(struct ingenic_slcd_drm *priv)
 {
 	u32 var;
@@ -508,7 +494,6 @@ static inline void ingenic_slcd_set_pio_mode(struct ingenic_slcd_drm *priv)
 	ingenic_slcd_set_clock_rate(priv,
 			     priv->disp.pio_clock ? priv->disp.pio_clock : 4687500,
 			     "PIO");
-	ingenic_slcd_commit_clock(priv);
 
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, JZ_SLCD_MCTRL_NOT_USE_TE|JZ_SLCD_MCTRL_GATE_MASK, JZ_SLCD_MCTRL_NOT_USE_TE);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCFG_NEW,
@@ -537,10 +522,6 @@ static inline void ingenic_slcd_set_dma_mode(struct ingenic_slcd_drm *priv)
 	// Peripheral clock speed is double of bus speed
 	// See X1000_PM.pdf p.87
 	ingenic_slcd_set_clock_rate(priv, priv->disp.bus_max_speed * 2, "DMA");
-	if (priv->disp.dma_lpcdr && priv->cgu)
-		writel(priv->disp.dma_lpcdr, priv->cgu + 0x64);
-	else
-		ingenic_slcd_commit_clock(priv);
 
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, JZ_SLCD_MCTRL_NOT_USE_TE,
 		priv->disp.use_te ? 0 : JZ_SLCD_MCTRL_NOT_USE_TE);
@@ -990,8 +971,6 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 
 	INGENIC_SLCD_U32(bus_max_speed, "ingenic,bus-max-speed");
 	INGENIC_SLCD_U32(pio_clock, "ingenic,pio-clock");
-	INGENIC_SLCD_U32(lcd_lpcdr, "ingenic,lcd-lpcdr");
-	INGENIC_SLCD_U32(dma_lpcdr, "ingenic,dma-lpcdr");
 	INGENIC_SLCD_U32(pio_rotation, "ingenic,pio-rotation");
 
 	INGENIC_SLCD_U32(hw_mcfg, "ingenic,hw-mcfg");
@@ -1230,7 +1209,6 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	ingenic_slcd_set_clock_rate(priv,
 			     disp->pio_clock ? disp->pio_clock : 4687500,
 			     "init");
-	ingenic_slcd_commit_clock(priv);
 
 	ingenic_slcd_quick_disable(priv);
 	ingenic_slcd_poll_busy(priv);
@@ -1495,28 +1473,6 @@ static ssize_t ingenic_slcd_sysfs_set_pio_rotation(struct device *dev,
 	return count;
 }
 
-static ssize_t ingenic_slcd_sysfs_set_dma_lpcdr(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	unsigned long val;
-	int err;
-
-	err = kstrtoul(buf, 0, &val);
-	if (err)
-		return err;
-	priv->disp.dma_lpcdr = val;
-	return count;
-}
-
-static ssize_t ingenic_slcd_sysfs_show_dma_lpcdr(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-
-	return sprintf(buf, "%08x\n", priv->disp.dma_lpcdr);
-}
-
 static ssize_t ingenic_slcd_sysfs_show_pio_rotation(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
@@ -1752,8 +1708,6 @@ static struct device_attribute ingenic_slcd_device_attrs_real[] = {
 		ingenic_slcd_sysfs_show_tx_mode, ingenic_slcd_sysfs_set_tx_mode),
 	__ATTR(pio_rotation, S_IRUGO | S_IWUSR,
 		ingenic_slcd_sysfs_show_pio_rotation, ingenic_slcd_sysfs_set_pio_rotation),
-	__ATTR(dma_lpcdr, S_IRUGO | S_IWUSR,
-		ingenic_slcd_sysfs_show_dma_lpcdr, ingenic_slcd_sysfs_set_dma_lpcdr),
 	__ATTR(tx_stats, S_IRUGO,
 		ingenic_slcd_sysfs_show_tx_stats, NULL),
 	__ATTR(completion_mode, S_IRUGO | S_IWUSR,
@@ -1774,7 +1728,6 @@ static struct attribute *ingenic_slcd_device_attrs[] = {
 	&ingenic_slcd_device_attrs_real[5].attr,
 	&ingenic_slcd_device_attrs_real[6].attr,
 	&ingenic_slcd_device_attrs_real[7].attr,
-	&ingenic_slcd_device_attrs_real[8].attr,
 	NULL,
 };
 
@@ -2535,11 +2488,6 @@ static int ingenic_slcd_bind(struct device *dev)
 		return PTR_ERR(priv->clk_lcd);
 	}
 
-	{
-		struct device_node *cgu_np = of_parse_phandle(dev->of_node, "ingenic,cgu", 0);
-		if (cgu_np)
-			priv->cgu = of_iomap(cgu_np, 0);
-	}
 
 	ret = ingenic_slcd_properties_load_examine(priv);
 	if (ret)
