@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/ingenic/ingenic,x1000-slcd.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Ingenic X1000 SLCD controller
+
+maintainers:
+  - Reimu NotMoe <reimu@sudomaker.com>
+
+description: |
+  The Ingenic X1000 SLCD controller drives a parallel command-mode display.
+  Controller and assembly values are described by properties on the
+  controller node.  The hiby,r2ii compatible identifies the HiBy R2 II
+  assembly; ingenic,x1000-slcd is the generic fallback.
+
+  Display sequences are fixed opcode/argument pairs.  The opcodes are
+  defined in include/dt-bindings/display/hiby,r2ii-display.h.  The property
+  length supplies the record count; there is no sentinel.
+
+properties:
+  compatible:
+    oneOf:
+      - items:
+          - const: hiby,r2ii
+          - const: ingenic,x1000-slcd
+      - const: ingenic,x1000-slcd
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    items:
+      - const: lcd
+
+  ingenic,cgu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Ingenic CGU node used for the LCD clock divider.
+
+  vcc-supply:
+    description: Display assembly VCC supply.
+
+  vddio-supply:
+    description: Display assembly I/O supply.
+
+  ingenic,width:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 32
+    maximum: 1024
+    multipleOf: 4
+    description: Native panel width in pixels.
+
+  ingenic,height:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 32
+    maximum: 1024
+    multipleOf: 4
+    description: Native panel height in pixels.
+
+  ingenic,bus-width:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [8, 16]
+    description: Host command/data bus width.
+
+  ingenic,bpp-vram:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [16, 32]
+    description: DRM framebuffer format (RGB565 or XRGB8888).
+
+  ingenic,bpp-panel:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [8, 16, 24]
+    description: Panel-side pixel width.
+
+  ingenic,reported-fps:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description: Frames per second advertised to DRM.
+
+  ingenic,bus-max-speed:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Maximum command/data bus clock in Hz.
+
+  ingenic,pio-clock:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: PIO clock in Hz used during panel sequences.
+
+  ingenic,lcd-lpcdr:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: LCD clock divider register value.
+
+  ingenic,dma-lpcdr:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: DMA clock divider register value.
+
+  ingenic,init-mcfg-new:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Initial SLCD MCFG_NEW value.
+
+  ingenic,init-mctrl:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Initial SLCD MCTRL value.
+
+  ingenic,pio-rotation:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 90, 180, 270]
+    description: Software rotation applied by the PIO path.
+
+  ingenic,sequence-format:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2]
+    description: Command/data packing format.
+
+  ingenic,use-pio:
+    type: boolean
+    description: Use PIO instead of descriptor DMA for frame output.
+
+  ingenic,use-te:
+    type: boolean
+    description: Enable tearing-effect input.
+
+  ingenic,bus-speed-advantage:
+    type: boolean
+    description: Enable the controller fast-mode bit.
+
+  ingenic,bootloader-init:
+    type: boolean
+    description: |
+      Preserve the bootloader's controller and panel initialization and take
+      over the framebuffer only.
+
+  ingenic,clkply-active-rising:
+    type: boolean
+    description: Clock polarity is active on the rising edge.
+
+  ingenic,fmt-conv:
+    type: boolean
+    description: Enable the controller format converter.
+
+  ingenic,cs-active-high:
+    type: boolean
+    description: Chip-select polarity is active high.
+
+  ingenic,wr-active-high:
+    type: boolean
+    description: Write-strobe polarity is active high.
+
+  ingenic,dc-command-high:
+    type: boolean
+    description: Command/data polarity is active high.
+
+  ingenic,hw-mcfg:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw MCFG override for compatibility bring-up.
+
+  ingenic,hw-mctrl:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw MCTRL override for compatibility bring-up.
+
+  ingenic,hw-mcfg-new:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw MCFG_NEW override for compatibility bring-up.
+
+  ingenic,hw-wtime:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw WTIME override for compatibility bring-up.
+
+  ingenic,hw-tas:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw TASH override for compatibility bring-up.
+
+  ingenic,hw-lcdc-cfg:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw LCD_CFG override for compatibility bring-up.
+
+  ingenic,hw-lcdc-vat:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw LCD_VAT override for compatibility bring-up.
+
+  ingenic,desc-cpos:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw descriptor CPOS override for compatibility bring-up.
+
+  ingenic,desc-descsize:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw descriptor size override for compatibility bring-up.
+
+  ingenic,desc-cmd-data:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw data descriptor command override.
+
+  ingenic,desc-cmd-command:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Raw command descriptor command override.
+
+  hiby,init-sequence:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    maxItems: 8192
+    description: |
+      Display power-on sequence as fixed opcode/argument pairs.  Opcodes
+      are HIBY_R2II_SEQ_COMMAND16, HIBY_R2II_SEQ_DATA16 and
+      HIBY_R2II_SEQ_DELAY_MS.
+
+  hiby,enable-sequence:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    maxItems: 8192
+    description: Sequence executed when the display pipe is enabled.
+
+  hiby,disable-sequence:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    maxItems: 8192
+    description: Sequence executed when the display pipe is disabled.
+
+  hiby,sleep-sequence:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    maxItems: 8192
+    description: Display sleep-in sequence.
+
+  hiby,resume-sequence:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    maxItems: 8192
+    description: Display sleep-out sequence.
+
+  hiby,write-sequence:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    maxItems: 2
+    description: Memory-write command used by the DMA descriptor.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - ingenic,width
+  - ingenic,height
+  - ingenic,bus-width
+  - ingenic,bpp-vram
+  - ingenic,bpp-panel
+  - ingenic,bus-max-speed
+  - ingenic,pio-clock
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/display/hiby,r2ii-display.h>
+
+    lcd-controller@13050000 {
+        compatible = "hiby,r2ii", "ingenic,x1000-slcd";
+        reg = <0x13050000 0x200>;
+        interrupts = <31>;
+        clocks = <&cgu 15>;
+        clock-names = "lcd";
+        ingenic,cgu = <&cgu>;
+
+        ingenic,width = <480>;
+        ingenic,height = <360>;
+        ingenic,bus-width = <16>;
+        ingenic,bpp-vram = <32>;
+        ingenic,bpp-panel = <16>;
+        ingenic,bus-max-speed = <21428571>;
+        ingenic,pio-clock = <42857143>;
+        ingenic,bootloader-init;
+
+        hiby,init-sequence = <
+            HIBY_R2II_SEQ_COMMAND16 0x1100
+            HIBY_R2II_SEQ_DELAY_MS 120
+            HIBY_R2II_SEQ_COMMAND16 0x2900
+        >;
+    };
+...

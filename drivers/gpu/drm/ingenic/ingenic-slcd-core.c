@@ -65,6 +65,8 @@
 
 #include "ingenic-slcd-regs.h"
 
+#include <dt-bindings/display/hiby,r2ii-display.h>
+
 #include <linux/bitfield.h>
 #include <linux/component.h>
 #include <linux/clk.h>
@@ -1033,22 +1035,22 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	INGENIC_SLCD_U32(sequence_format, "ingenic,sequence-format");
 #undef INGENIC_SLCD_U32
 
-	ret = ingenic_slcd_sequence_parse(dev, "ingenic,init-sequence", &disp->init_sequence);
+	ret = ingenic_slcd_sequence_parse(dev, "hiby,init-sequence", &disp->init_sequence);
 	if (ret)
 		return ret;
-	ret = ingenic_slcd_sequence_parse(dev, "ingenic,sleep-sequence", &disp->sleep_sequence);
+	ret = ingenic_slcd_sequence_parse(dev, "hiby,sleep-sequence", &disp->sleep_sequence);
 	if (ret)
 		return ret;
-	ret = ingenic_slcd_sequence_parse(dev, "ingenic,resume-sequence", &disp->resume_sequence);
+	ret = ingenic_slcd_sequence_parse(dev, "hiby,resume-sequence", &disp->resume_sequence);
 	if (ret)
 		return ret;
-	ret = ingenic_slcd_sequence_parse(dev, "ingenic,enable-sequence", &disp->enable_sequence);
+	ret = ingenic_slcd_sequence_parse(dev, "hiby,enable-sequence", &disp->enable_sequence);
 	if (ret)
 		return ret;
-	ret = ingenic_slcd_sequence_parse(dev, "ingenic,disable-sequence", &disp->disable_sequence);
+	ret = ingenic_slcd_sequence_parse(dev, "hiby,disable-sequence", &disp->disable_sequence);
 	if (ret)
 		return ret;
-	ret = ingenic_slcd_sequence_parse(dev, "ingenic,write-sequence", &disp->write_sequence);
+	ret = ingenic_slcd_sequence_parse(dev, "hiby,write-sequence", &disp->write_sequence);
 	if (ret)
 		return ret;
 
@@ -1086,7 +1088,7 @@ static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
 	struct ingenic_slcd_seq_step *steps;
 	unsigned int total_delay = 0;
 	unsigned int i;
-	u16 *values;
+	u32 *values;
 	int count;
 	int ret;
 
@@ -1095,7 +1097,7 @@ static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
 	if (!device_property_present(dev, prop))
 		return 0;
 
-	count = device_property_count_u16(dev, prop);
+	count = device_property_count_u32(dev, prop);
 	if (count < 0)
 		return dev_err_probe(dev, count, "%s: invalid cell count\n", prop);
 	if (!count)
@@ -1111,7 +1113,7 @@ static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
 	if (!values)
 		return -ENOMEM;
 
-	ret = device_property_read_u16_array(dev, prop, values, count);
+	ret = device_property_read_u32_array(dev, prop, values, count);
 	if (ret) {
 		dev_err(dev, "%s: cannot read sequence\n", prop);
 		goto out_free_values;
@@ -1125,17 +1127,22 @@ static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
 
 	for (i = 0; i < count; i += 2) {
 		struct ingenic_slcd_seq_step *step = &steps[i / 2];
-		u16 type = values[i];
-		u16 value = values[i + 1];
+		u32 type = values[i];
+		u32 value = values[i + 1];
 
 		switch (type) {
-		case 1:
-			step->op = INGENIC_SLCD_SEQ_CMD16;
+		case HIBY_R2II_SEQ_COMMAND16:
+		case HIBY_R2II_SEQ_DATA16:
+			if (value > 0xffff) {
+				dev_err(dev, "%s: record %u: 16-bit value 0x%x is too large\n",
+					prop, i / 2, value);
+				ret = -EINVAL;
+				goto out_free_steps;
+			}
+			step->op = type == HIBY_R2II_SEQ_COMMAND16 ?
+				INGENIC_SLCD_SEQ_CMD16 : INGENIC_SLCD_SEQ_DATA16;
 			break;
-		case 2:
-			step->op = INGENIC_SLCD_SEQ_DATA16;
-			break;
-		case 3:
+		case HIBY_R2II_SEQ_DELAY_MS:
 			step->op = INGENIC_SLCD_SEQ_DELAY_MS;
 			if (value > INGENIC_SLCD_SEQ_MAX_DELAY_MS) {
 				dev_err(dev, "%s: record %u: delay %u exceeds %u ms\n",
