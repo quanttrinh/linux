@@ -4,11 +4,10 @@
 //
 // Copyright (C) 2023, Reimu NotMoe <reimu@sudomaker.com>
 
-#ifndef DRIVERS_GPU_DRM_INGENIC_X1000_SLCDC_DRM_H
-#define DRIVERS_GPU_DRM_INGENIC_X1000_SLCDC_DRM_H
+#ifndef DRIVERS_GPU_DRM_INGENIC_SLCD_REGS_H
+#define DRIVERS_GPU_DRM_INGENIC_SLCD_REGS_H
 
 #include <linux/bitops.h>
-#include <linux/mod_devicetable.h>
 #include <linux/types.h>
 
 #define JZ_REG_LCD_CFG				0x00
@@ -132,40 +131,4 @@
 
 #define JZ_SLCD_MSTATE_BUSY				BIT(0)
 
-/* A board assembly: fixed geometry, register and descriptor values. */
-struct ingenic_slcd_board {
-	const char *name;
-	u16 width, height;
-	u8 buswidth;
-	u8 bpp_vram, bpp_panel;
-	u16 reported_fps;
-	u32 bus_max_speed;
-	u32 pio_clock;
-	u32 lcd_lpcdr;
-	u32 dma_lpcdr;
-	u32 init_mcfg_new;
-	u32 init_mctrl;
-	u32 hw_mcfg;
-	u32 hw_mctrl;
-	u32 hw_mcfg_new;
-	u32 hw_wtime;
-	u32 hw_tas;
-	u32 hw_lcdc_cfg;
-	u32 hw_lcdc_vat;
-	u32 desc_cpos;
-	u32 desc_descsize;
-	u32 desc_cmd_data;
-	u32 desc_cmd_command;
-	bool use_pio;
-	u16 pio_rotation;
-	bool clkply_active_rising;
-	bool fmt_conv;
-	u8 sequence_format;
-	bool use_te;
-	bool bus_speed_advantage;
-	bool bootloader_init;
-};
-
-extern const struct of_device_id ingenic_slcd_of_match[];
-
-#endif /* DRIVERS_GPU_DRM_INGENIC_X1000_SLCDC_DRM_H */
+#endif /* DRIVERS_GPU_DRM_INGENIC_SLCD_REGS_H */

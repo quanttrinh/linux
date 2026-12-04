@@ -31,8 +31,8 @@ config DRM_INGENIC_SLCD
 	select DRM_GEM_DMA_HELPER
 	select DRM_GEM_SHMEM_HELPER
 	help
-	  KMS driver for the X1000 SLCD controller with board profiles and a
-	  DT-driven fallback.
+	  KMS driver for the Ingenic X1000 SLCD controller.  Board and panel
+	  settings are described entirely in the device tree.
 
 config DRM_INGENIC_IPU
 	bool "IPU support for Ingenic SoCs"

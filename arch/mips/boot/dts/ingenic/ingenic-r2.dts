@@ -528,7 +528,7 @@
 };
 
 &slcd {
-	compatible = "hiby,r2ii", "ingenic,x1000-slcd";
+	compatible = "ingenic,x1000-slcd";
 	status = "okay";
 	vcc-supply = <&bldo1>;
 	vddio-supply = <&bldo2>;
@@ -536,8 +536,37 @@
 	assigned-clocks = <&cgu X1000_CLK_LCD>;
 	assigned-clock-parents = <&cgu X1000_CLK_MPLL>;
 	assigned-clock-rates = <42857143>;
+
+	ingenic,width = <480>;
+	ingenic,height = <360>;
+	ingenic,bus-width = <16>;
+	ingenic,bpp-vram = <32>;
+	ingenic,bpp-panel = <16>;
+	ingenic,reported-fps = <60>;
+	ingenic,bus-max-speed = <21428571>;
+	ingenic,pio-clock = <42857143>;
+	ingenic,lcd-lpcdr = <0x9000000d>;
+	ingenic,dma-lpcdr = <0x8000000e>;
+	ingenic,init-mcfg-new = <0x1>;
+	ingenic,init-mctrl = <0x5>;
+	ingenic,hw-mcfg = <0x00001400>;
+	ingenic,hw-mctrl = <0x00000115>;
+	ingenic,hw-mcfg-new = <0x00004001>;
+	ingenic,hw-wtime = <0>;
+	ingenic,hw-tas = <0>;
+	ingenic,hw-lcdc-cfg = <0>;
+	ingenic,hw-lcdc-vat = <0>;
+	ingenic,desc-cpos = <0x2d000000>;
+	ingenic,desc-descsize = <0xff1671df>;
+	ingenic,desc-cmd-data = <0x4402a300>;
+	ingenic,desc-cmd-command = <0x24000001>;
+	ingenic,pio-rotation = <270>;
+	ingenic,bus-speed-advantage;
+	ingenic,fmt-conv;
+	ingenic,bootloader-init;
+
 	/* SSD2805 bridge and LMS245DC08 panel power-on sequence. */
-	init-sequence = /bits/ 16 <
+	ingenic,init-sequence = /bits/ 16 <
 		1 0xb900 2 0x0000 1 0xba00 2 0x2701 1 0xb900 2 0x0100 3 0x000a 1 0xd600
 		2 0x0501 1 0xb800 2 0x0000 1 0xbb00 2 0x8400 1 0xb700 2 0x1002 1 0xbe00
 		2 0xe001 1 0x0100 2 0x0000 3 0x0001 1 0x3800 2 0x0000 3 0x0001 1 0xbc00
@@ -583,17 +612,17 @@
 		1 0xbc00 2 0x0046 1 0xbd00 2 0x0500 1 0x2c00 1 0xb700 2 0x4102
 	>;
 	/* DCS display-off/sleep-in and sleep-out/display-on. */
-	sleep-sequence = /bits/ 16 <
+	ingenic,sleep-sequence = /bits/ 16 <
 		1 0xbc00 2 0x0000 1 0xbd00 2 0x0000
 		1 0x2800 2 0x0000 3 0x0078
 		1 0x1000 2 0x0000 3 0x0078
 	>;
-	resume-sequence = /bits/ 16 <
+	ingenic,resume-sequence = /bits/ 16 <
 		1 0xbc00 2 0x0000 1 0xbd00 2 0x0000
 		1 0x1100 2 0x0000 3 0x0078
 		1 0x2900 2 0x0000 3 0x0078
 	>;
-	write-sequence = /bits/ 16 < 1 0x2c >;
+	ingenic,write-sequence = /bits/ 16 < 1 0x2c >;
 };
 
 &otg_phy {

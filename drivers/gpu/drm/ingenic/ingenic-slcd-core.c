@@ -63,7 +63,7 @@
 // 2024-09-10: Examined Ingenic's old 3.10 kernel source and confirmed the absence of FG1
 
 
-#include "ingenic-slcd-drm.h"
+#include "ingenic-slcd-regs.h"
 
 #include <linux/bitfield.h>
 #include <linux/component.h>
@@ -233,6 +233,7 @@ struct ingenic_slcd_display {
 
 	bool use_te;
 	bool bus_speed_advantage;
+	bool bootloader_init;
 	bool cs_active_high;
 	bool wr_active_high;
 	bool dc_command_high;
@@ -259,7 +260,6 @@ struct ingenic_slcd_drm {
 	// Driver internals
 	struct ingenic_slcd_runtime_data rt_data;
 	struct ingenic_slcd_display disp;
-	const struct ingenic_slcd_board *board;
 
 	// DRM stuff
 	struct drm_device drm;
@@ -930,22 +930,17 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 
 	unsigned int vals[2];
 
-#define INGENIC_SLCD_FIELD(field, prop) \
-	do { \
-		if (priv->board) \
-			disp->field = priv->board->field; \
-		else \
-			disp->field = ingenic_slcd_property_value(dev, prop); \
-	} while (0)
+#define INGENIC_SLCD_U32(field, prop) \
+	disp->field = ingenic_slcd_property_value(dev, prop)
 
 
 	if (!dev_fwnode(dev)) {
-		dev_err(dev, "Missing platform data or properties\n");
+		dev_err(dev, "Missing device tree properties\n");
 		return -EINVAL;
 	}
 
-	INGENIC_SLCD_FIELD(width, "width");
-	INGENIC_SLCD_FIELD(height, "height");
+	INGENIC_SLCD_U32(width, "ingenic,width");
+	INGENIC_SLCD_U32(height, "ingenic,height");
 
 	vals[0] = disp->width;
 	vals[1] = disp->height;
@@ -959,18 +954,18 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 		}
 	}
 
-	INGENIC_SLCD_FIELD(buswidth, "buswidth");
+	INGENIC_SLCD_U32(buswidth, "ingenic,bus-width");
 
 	switch (disp->buswidth) {
 	case 8:
 	case 16:
 		break;
 	default:
-		dev_err(dev, "buswidth must be 8 or 16\n");
+		dev_err(dev, "bus width must be 8 or 16\n");
 		return -EINVAL;
 	}
 
-	INGENIC_SLCD_FIELD(bpp_vram, "bpp-vram");
+	INGENIC_SLCD_U32(bpp_vram, "ingenic,bpp-vram");
 
 	switch (disp->bpp_vram) {
 	case 16:
@@ -986,7 +981,7 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	INGENIC_SLCD_FIELD(bpp_panel, "bpp-panel");
+	INGENIC_SLCD_U32(bpp_panel, "ingenic,bpp-panel");
 
 	switch (disp->bpp_panel) {
 	case 8:
@@ -1009,53 +1004,56 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	INGENIC_SLCD_FIELD(reported_fps, "reported-fps");
+	INGENIC_SLCD_U32(reported_fps, "ingenic,reported-fps");
 
 	if (!disp->reported_fps)
 		disp->reported_fps = 60;
 
+	disp->use_te = device_property_read_bool(dev, "ingenic,use-te");
+	disp->bus_speed_advantage = device_property_read_bool(dev, "ingenic,bus-speed-advantage");
+	disp->bootloader_init = device_property_read_bool(dev, "ingenic,bootloader-init");
+	disp->use_pio = device_property_read_bool(dev, "ingenic,use-pio");
+	disp->clkply_active_rising = device_property_read_bool(dev, "ingenic,clkply-active-rising");
+	disp->fmt_conv = device_property_read_bool(dev, "ingenic,fmt-conv");
+	disp->cs_active_high = device_property_read_bool(dev, "ingenic,cs-active-high");
+	disp->wr_active_high = device_property_read_bool(dev, "ingenic,wr-active-high");
+	disp->dc_command_high = device_property_read_bool(dev, "ingenic,dc-command-high");
 
-	INGENIC_SLCD_FIELD(use_te, "use-te");
-	INGENIC_SLCD_FIELD(bus_speed_advantage, "bus-speed-advantage");
+	INGENIC_SLCD_U32(bus_max_speed, "ingenic,bus-max-speed");
+	INGENIC_SLCD_U32(pio_clock, "ingenic,pio-clock");
+	INGENIC_SLCD_U32(lcd_lpcdr, "ingenic,lcd-lpcdr");
+	INGENIC_SLCD_U32(dma_lpcdr, "ingenic,dma-lpcdr");
+	INGENIC_SLCD_U32(init_mcfg_new, "ingenic,init-mcfg-new");
+	INGENIC_SLCD_U32(init_mctrl, "ingenic,init-mctrl");
+	INGENIC_SLCD_U32(pio_rotation, "ingenic,pio-rotation");
 
-	INGENIC_SLCD_FIELD(bus_max_speed, "bus-max-speed");
-	INGENIC_SLCD_FIELD(pio_clock, "pio-clock");
-	INGENIC_SLCD_FIELD(lcd_lpcdr, "lcd-lpcdr");
-	INGENIC_SLCD_FIELD(dma_lpcdr, "dma-lpcdr");
-	INGENIC_SLCD_FIELD(init_mcfg_new, "init-mcfg-new");
-	INGENIC_SLCD_FIELD(init_mctrl, "init-mctrl");
-	INGENIC_SLCD_FIELD(use_pio, "use-pio");
-	INGENIC_SLCD_FIELD(pio_rotation, "pio-rotation");
+	INGENIC_SLCD_U32(hw_mcfg, "ingenic,hw-mcfg");
+	INGENIC_SLCD_U32(hw_mctrl, "ingenic,hw-mctrl");
+	INGENIC_SLCD_U32(hw_mcfg_new, "ingenic,hw-mcfg-new");
+	INGENIC_SLCD_U32(hw_wtime, "ingenic,hw-wtime");
+	INGENIC_SLCD_U32(hw_tas, "ingenic,hw-tas");
+	INGENIC_SLCD_U32(hw_lcdc_cfg, "ingenic,hw-lcdc-cfg");
+	INGENIC_SLCD_U32(hw_lcdc_vat, "ingenic,hw-lcdc-vat");
 
-	INGENIC_SLCD_FIELD(hw_mcfg, "hw-mcfg");
-	INGENIC_SLCD_FIELD(hw_mctrl, "hw-mctrl");
-	INGENIC_SLCD_FIELD(hw_mcfg_new, "hw-mcfg-new");
-	INGENIC_SLCD_FIELD(hw_wtime, "hw-wtime");
-	INGENIC_SLCD_FIELD(hw_tas, "hw-tas");
-	INGENIC_SLCD_FIELD(hw_lcdc_cfg, "hw-lcdc-cfg");
-	INGENIC_SLCD_FIELD(hw_lcdc_vat, "hw-lcdc-vat");
+	INGENIC_SLCD_U32(desc_cpos, "ingenic,desc-cpos");
+	INGENIC_SLCD_U32(desc_descsize, "ingenic,desc-descsize");
+	INGENIC_SLCD_U32(desc_cmd_data, "ingenic,desc-cmd-data");
+	INGENIC_SLCD_U32(desc_cmd_command, "ingenic,desc-cmd-command");
 
-	INGENIC_SLCD_FIELD(desc_cpos, "desc-cpos");
-	INGENIC_SLCD_FIELD(desc_descsize, "desc-descsize");
-	INGENIC_SLCD_FIELD(desc_cmd_data, "desc-cmd-data");
-	INGENIC_SLCD_FIELD(desc_cmd_command, "desc-cmd-command");
-	INGENIC_SLCD_FIELD(clkply_active_rising, "clkply-active-rising");
-	INGENIC_SLCD_FIELD(fmt_conv, "fmt-conv");
+	/* Sequence format:
+	 * 0 - (default) no conversion, clipped to bus width;
+	 * 1 - 16-bit to 2x8-bit, big endian;
+	 * 2 - 16-bit to 2x8-bit, little endian.
+	 */
+	INGENIC_SLCD_U32(sequence_format, "ingenic,sequence-format");
+#undef INGENIC_SLCD_U32
 
-
-	// Sequence format:
-	// 0 - (Default) No conversion, clipped to bus width. e.g. 0x2c -> 0x2c
-	// 1 - 16bit to 2x8bit, big endian. e.g. 0x2c00 -> 0x2c 0x00 (such as NT35510 and R61509V)
-	// 2 - 16bit to 2x8bit, little endian. e.g. 0x2c00 -> 0x00 0x2c
-	INGENIC_SLCD_FIELD(sequence_format, "sequence-format");
-#undef INGENIC_SLCD_FIELD
-
-	ingenic_slcd_property_array_value(dev, "init-sequence", &disp->init_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "sleep-sequence", &disp->sleep_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "resume-sequence", &disp->resume_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "enable-sequence", &disp->enable_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "disable-sequence", &disp->disable_sequence, NULL);
-	ingenic_slcd_property_array_value(dev, "write-sequence", &disp->write_sequence, NULL);
+	ingenic_slcd_property_array_value(dev, "ingenic,init-sequence", &disp->init_sequence, NULL);
+	ingenic_slcd_property_array_value(dev, "ingenic,sleep-sequence", &disp->sleep_sequence, NULL);
+	ingenic_slcd_property_array_value(dev, "ingenic,resume-sequence", &disp->resume_sequence, NULL);
+	ingenic_slcd_property_array_value(dev, "ingenic,enable-sequence", &disp->enable_sequence, NULL);
+	ingenic_slcd_property_array_value(dev, "ingenic,disable-sequence", &disp->disable_sequence, NULL);
+	ingenic_slcd_property_array_value(dev, "ingenic,write-sequence", &disp->write_sequence, NULL);
 
 	// Change FPS a little bit to prevent 180 and 270 get discarded by the arrogant drm internals
 	priv->mode[0] = ingenic_slcd_display_mode(disp->width, disp->height, disp->reported_fps - 1, "_0");
@@ -1144,7 +1142,7 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 		return ret;
 	}
 
-	if (priv->board && priv->board->bootloader_init) {
+	if (disp->bootloader_init) {
 		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 				   JZ_SLCD_MCTRL_NOT_USE_TE,
 				   JZ_SLCD_MCTRL_NOT_USE_TE);
@@ -2447,7 +2445,6 @@ static int ingenic_slcd_bind(struct device *dev)
 	priv->dev = dev;
 	disp = &priv->disp;
 	drm = &priv->drm;
-	priv->board = of_device_get_match_data(dev);
 
 	platform_set_drvdata(pdev, priv);
 
@@ -2707,6 +2704,12 @@ static int __maybe_unused ingenic_slcd_resume(struct device *dev)
 }
 
 static SIMPLE_DEV_PM_OPS(ingenic_slcd_pm_ops, ingenic_slcd_suspend, ingenic_slcd_resume);
+
+static const struct of_device_id ingenic_slcd_of_match[] = {
+	{ .compatible = "ingenic,x1000-slcd" },
+	{ /* sentinel */ },
+};
+MODULE_DEVICE_TABLE(of, ingenic_slcd_of_match);
 
 static struct platform_driver ingenic_slcd_driver = {
 	.driver = {
