@@ -154,18 +154,11 @@ struct ingenic_dma_hwdescs {
 
 struct ingenic_slcd_runtime_data {
 	bool in_dma_mode;
-	bool vsync_enabled;
 	bool dma_running;
-	bool preserve_switched;
-	bool te_pending;
-	bool te_irq_enabled;
 	bool tx_owned;
-	int te_irq;
-	struct gpio_desc *te_gpio;
 	int rotation;
 	u32 dtimes_dma;
 	u32 pitch;
-	struct timer_list idle_timer;
 	struct drm_rect old_rect;
 
 	u64 stat_frames;
@@ -231,21 +224,14 @@ struct ingenic_slcd_display {
 	u32 desc_cmd_data;
 	u32 desc_cmd_command;
 
-	bool send_write_cmd;
-	bool full_init;
 
-	bool use_te_irq;
 	bool use_pio;
 	u16 pio_rotation;
 	bool clkply_active_rising;
 	bool fmt_conv;
 	u8 sequence_format;
-	u8 debug;
 
-	bool skip_panel_init;
-	bool preserve_uboot;
 	bool use_te;
-	bool te_active_low;
 	bool bus_speed_advantage;
 	bool cs_active_high;
 	bool wr_active_high;
@@ -296,7 +282,6 @@ struct ingenic_slcd_drm {
 
 	struct ingenic_dma_hwdescs *dma_hwdescs;
 	dma_addr_t dma_hwdescs_phys;
-	dma_addr_t uboot_fb_phys;
 
 	/* Coherent transfer buffer: hostile-cache-free staging for the SLCD
 	 * DMA engine. The GEM framebuffer is copied here on every update. */
@@ -376,7 +361,9 @@ static inline bool is_valid_degree(unsigned val) {
 	return (val % 90) == 0;
 }
 
-static void r2drm_execute_panel_sequence(struct ingenic_slcd_drm *priv, u16 *seq);
+
+static void r2drm_execute_panel_sequence_raw(struct ingenic_slcd_drm *priv,
+					     u16 *seq);
 
 static inline void r2drm_quick_enable(struct ingenic_slcd_drm *priv)
 {
@@ -767,7 +754,7 @@ static void r2drm_update_panel_window(struct ingenic_slcd_drm *priv, bool rotate
 		}
 	}
 
-	r2drm_execute_panel_sequence(priv, seq);
+	r2drm_execute_panel_sequence_raw(priv, seq);
 
 	kfree(seq);
 
@@ -821,48 +808,10 @@ static int r2drm_wait_eof(struct ingenic_slcd_drm *priv)
 					50, 50 * USEC_PER_MSEC);
 }
 
-static void r2drm_dma_trace(struct ingenic_slcd_drm *priv, const char *tag)
-{
-	u32 ctrl, state, da0, mcfg, mcfgn, mctrl, mstate;
-
-	if (!priv->disp.debug)
-		return;
-
-	regmap_read(priv->map, JZ_REG_LCD_CTRL, &ctrl);
-	regmap_read(priv->map, JZ_REG_LCD_STATE, &state);
-	regmap_read(priv->map, JZ_REG_LCD_DA0, &da0);
-	regmap_read(priv->map, JZ_REG_SLCD_MCFG, &mcfg);
-	regmap_read(priv->map, JZ_REG_SLCD_MCFG_NEW, &mcfgn);
-	regmap_read(priv->map, JZ_REG_SLCD_MCTRL, &mctrl);
-	regmap_read(priv->map, JZ_REG_SLCD_MSTATE, &mstate);
-	dev_info(priv->dev,
-		 "dma[%s] ctrl=%08x state=%08x da0=%08x mcfg=%08x mcfgn=%08x mctrl=%08x mstate=%08x\n",
-		 tag, ctrl, state, da0, mcfg, mcfgn, mctrl, mstate);
-}
-
-static void r2drm_dma_trace_desc(struct ingenic_slcd_drm *priv)
-{
-	struct ingenic_dma_hwdesc *hd = priv->dma_hwdescs->hwdesc;
-	int i;
-
-	if (!priv->disp.debug)
-		return;
-
-	for (i = 0; i < 3; i++)
-		dev_info(priv->dev,
-			 "dma desc[%d] next=%08x addr=%08x id=%08x cmd=%08x off=%08x pw=%08x cpos=%08x size=%08x\n",
-			 i, hd[i].next, hd[i].addr, hd[i].id, hd[i].cmd,
-			 hd[i].offsize, hd[i].pagewidth, hd[i].cpos,
-			 hd[i].descsize);
-	dev_info(priv->dev, "dma src[0..3]=%08x %08x %08x %08x\n",
-		 ((u32 *)priv->dma_src_cpu)[0], ((u32 *)priv->dma_src_cpu)[1],
-		 ((u32 *)priv->dma_src_cpu)[2], ((u32 *)priv->dma_src_cpu)[3]);
-}
-
 static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 {
 	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
-	u32 mctrl, state;
+	u32 state;
 	u64 t_start = 0;
 	unsigned long stat_flags;
 	int ret;
@@ -874,7 +823,6 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_GATE_MASK, 0);
 
-	r2drm_dma_trace(priv, "A-before");
 
 	/* 1. Freeze the inherited/previous transfer. */
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
@@ -894,7 +842,6 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 	 * Enter DMA mode and load our descriptors once. */
 	rt->in_dma_mode = false;
 	r2drm_set_dma_mode(priv);
-	r2drm_dma_trace(priv, "C-dma-mode");
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_DMASTART | JZ_SLCD_MCTRL_DMATXEN, 0);
 	r2drm_quick_disable(priv);
@@ -905,8 +852,6 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 			   rt->dtimes_dma | JZ_SLCD_MCFGNEW_FMT_CONV);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_NOT_USE_TE, JZ_SLCD_MCTRL_NOT_USE_TE);
-	r2drm_dma_trace_desc(priv);
-	r2drm_dma_trace(priv, "D-before-start");
 
 	/* 4. Rockbox start order: MODE|START, wait BUSY, TX_EN, DA0, ENABLE. */
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
@@ -967,10 +912,6 @@ static int r2drm_run_transaction(struct ingenic_slcd_drm *priv)
 		goto out_stop;
 	}
 
-	regmap_read(priv->map, JZ_REG_SLCD_MCTRL, &mctrl);
-	if (priv->disp.debug)
-		dev_info(priv->dev, "tx: ok mctrl=%08x\n", mctrl);
-	r2drm_dma_trace(priv, "E-done");
 	rt->dma_running = true;
 	rt->tx_owned = true;
 	if (rt->idle_gate)
@@ -989,25 +930,6 @@ out_stop:
 	dev_err(priv->dev, "tx: aborted, engine stopped\n");
 	mutex_unlock(&priv->tx_lock);
 	return ret;
-}
-
-static inline int r2drm_dma_once(struct ingenic_slcd_drm *priv)
-{
-	return r2drm_run_transaction(priv);
-}
-
-static irqreturn_t r2drm_te_irq_handler(int irq, void *data)
-{
-	struct ingenic_slcd_drm *priv = data;
-	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
-
-	if (rt->te_pending) {
-		rt->te_pending = false;
-		r2drm_dma_once(priv);
-	}
-	disable_irq_nosync(rt->te_irq);
-	rt->te_irq_enabled = false;
-	return IRQ_HANDLED;
 }
 
 static void r2drm_controller_enable(struct ingenic_slcd_drm *priv) {
@@ -1200,7 +1122,6 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	disp->debug = r2drm_property_value(dev, "debug");
 	disp->rotation_default = r2drm_property_value(dev, "rotation-default");
 	disp->reported_fps = r2drm_property_value(dev, "reported-fps");
 
@@ -1214,10 +1135,7 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 
 	rt_data->rotation = -1;
 
-	disp->skip_panel_init = r2drm_property_value(dev, "skip-panel-init");
-	disp->preserve_uboot = r2drm_property_value(dev, "preserve-uboot");
 	disp->use_te = r2drm_property_value(dev, "use-te");
-	disp->te_active_low = r2drm_property_value(dev, "te-active-low");
 	disp->bus_speed_advantage = r2drm_property_value(dev, "bus-speed-advantage");
 
 	disp->bus_max_speed = r2drm_property_value(dev, "bus-max-speed");
@@ -1241,12 +1159,9 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 	disp->desc_descsize = r2drm_property_value(dev, "desc-descsize");
 	disp->desc_cmd_data = r2drm_property_value(dev, "desc-cmd-data");
 	disp->desc_cmd_command = r2drm_property_value(dev, "desc-cmd-command");
-	disp->send_write_cmd = r2drm_property_value(dev, "send-write-cmd");
-	disp->full_init = r2drm_property_value(dev, "full-init");
 	disp->clkply_active_rising = r2drm_property_value(dev, "clkply-active-rising");
 	disp->fmt_conv = r2drm_property_value(dev, "fmt-conv");
 
-	disp->use_te_irq = r2drm_property_value(dev, "use-te-irq");
 
 	// Sequence format:
 	// 0 - (Default) No conversion, clipped to bus width. e.g. 0x2c -> 0x2c
@@ -1272,10 +1187,8 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 	priv->mode[2] = r2drm_display_mode(disp->width, disp->height, disp->reported_fps + 1, "_180");
 	priv->mode[3] = r2drm_display_mode(disp->height, disp->width, disp->reported_fps + 1, "_270");
 
-	if (!disp->preserve_uboot) {
-		disp->gpio_reset = r2drm_request_gpio(priv, "reset");
-		disp->gpio_rd = r2drm_request_gpio(priv, "rd");
-	}
+	disp->gpio_reset = r2drm_request_gpio(priv, "reset");
+	disp->gpio_rd = r2drm_request_gpio(priv, "rd");
 
 	return 0;
 }
@@ -1322,16 +1235,6 @@ static void r2drm_execute_panel_sequence_raw(struct ingenic_slcd_drm *priv,
 
 }
 
-/* Guarded variant: bring-up sequences are skipped while preserving the
- * U-Boot logo.  Explicit screen-off/on uses the raw variant. */
-static void r2drm_execute_panel_sequence(struct ingenic_slcd_drm *priv,
-					 u16 *seq)
-{
-	if (!seq || priv->disp.preserve_uboot)
-		return;
-	r2drm_execute_panel_sequence_raw(priv, seq);
-}
-
 static void r2drm_reset_panel(struct ingenic_slcd_drm *priv)
 {
 	struct ingenic_slcd_display *disp = &priv->disp;
@@ -1358,28 +1261,11 @@ static int r2drm_configure_hardware(struct ingenic_slcd_drm *priv)
 	int ret;
 
 	/* The driver owns one reference to the LCD clock for the lifetime of
-	 * the device, including preserve-uboot mode where U-Boot left it
-	 * running.  This balances unbind/suspend/resume and is the
-	 * prerequisite for runtime PM. */
+	 * the device.  This balances unbind/suspend/resume. */
 	ret = clk_prepare_enable(priv->clk_lcd);
 	if (ret) {
 		dev_err(priv->dev, "Unable to start SLCDC clock\n");
 		return ret;
-	}
-
-	/* Preserve U-Boot's initialized panel without touching hardware. */
-	if (disp->preserve_uboot && !disp->full_init) {
-		priv->uboot_fb_phys = r2drm_property_value(priv->dev, "uboot-fb-phys");
-		if (!priv->uboot_fb_phys)
-			priv->uboot_fb_phys = 0x02200000;
-		dev_info(priv->dev, "preserving U-Boot scanout at 0x%08x\n",
-			 priv->uboot_fb_phys);
-		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
-				   JZ_SLCD_MCTRL_NOT_USE_TE,
-				   JZ_SLCD_MCTRL_NOT_USE_TE);
-		priv->rt_data.in_dma_mode = true;
-		priv->rt_data.dma_running = true;
-		return 0;
 	}
 
 	r2drm_set_clock_rate(priv,
@@ -1445,14 +1331,16 @@ static int r2drm_configure_hardware(struct ingenic_slcd_drm *priv)
 	regmap_write(priv->map, JZ_REG_SLCD_WTIME, disp->hw_wtime);
 	regmap_write(priv->map, JZ_REG_SLCD_TASH, disp->hw_tas);
 
-	if (!disp->skip_panel_init) {
-		r2drm_reset_panel(priv);
-		msleep(1000);
-		r2drm_execute_panel_sequence(priv, disp->init_sequence);
-	}
+	r2drm_quick_enable(priv);
+	r2drm_reset_panel(priv);
+	msleep(1000);
+	r2drm_execute_panel_sequence_raw(priv, disp->init_sequence);
 
 	regmap_update_bits(priv->map, JZ_REG_LCD_CTRL, JZ_LCD_CTRL_BURST_MASK,
 			   JZ_LCD_CTRL_BURST_64);
+	/* The controller may start from the chain as soon as it is enabled;
+	 * point the data descriptor at a valid, zeroed buffer. */
+	r2drm_update_hwdesc_fb_phys(priv, priv->dma_src_dma);
 	r2drm_controller_enable(priv);
 	dev_info(priv->dev,
 		 "hw init: cfg=%08x vat=%08x mcfg=%08x mctrl=%08x mcfg_new=%08x\n",
@@ -2030,7 +1918,7 @@ static void r2drm_set_rotation(struct ingenic_slcd_drm *priv,
 
 	x1000_slcdc_debug(priv->dev, "panel rotation changed to %d\n", deg);
 
-	r2drm_execute_panel_sequence(priv, seq);
+	r2drm_execute_panel_sequence_raw(priv, seq);
 	r2drm_update_panel_window(priv, r);
 }
 
@@ -2107,18 +1995,6 @@ r2drm_process_crtc_vblank_event(struct drm_crtc *crtc) {
 	}
 }
 
-static void
-r2drm_idle_timer_callback(struct timer_list *t)
-{
-	struct ingenic_slcd_runtime_data *rt_data = from_timer(rt_data, t, idle_timer);
-	struct ingenic_slcd_drm *priv = container_of(rt_data, struct ingenic_slcd_drm, rt_data);
-
-	if (rt_data->dma_running && !priv->disp.preserve_uboot) {
-		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, JZ_SLCD_MCTRL_DMAMODE, JZ_SLCD_MCTRL_DMAMODE);
-		rt_data->dma_running = false;
-		// printk("idle\n");
-	}
-}
 
 static int r2drm_copy_framebuffer(struct ingenic_slcd_drm *priv,
 				  struct drm_framebuffer *fb)
@@ -2164,21 +2040,18 @@ r2drm_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 	dma_addr_t dst = 0;
 	int rotation;
 
-	timer_setup(&rt_data->idle_timer, r2drm_idle_timer_callback, 0);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_GATE_MASK, 0);
 	rt_data->dma_src_valid = false;
 	rt_data->panel_sync = false;
 
-	if (!priv->disp.preserve_uboot) {
-		r2drm_dma_pause(priv);
-		rotation = r2drm_rotation_from_mode(priv, mode);
-		if (rt_data->rotation != rotation) {
-			r2drm_set_rotation(priv, rotation);
-			rt_data->rotation = rotation;
-		}
-		r2drm_execute_panel_sequence(priv, priv->disp.enable_sequence);
+	r2drm_dma_pause(priv);
+	rotation = r2drm_rotation_from_mode(priv, mode);
+	if (rt_data->rotation != rotation) {
+		r2drm_set_rotation(priv, rotation);
+		rt_data->rotation = rotation;
 	}
+	r2drm_execute_panel_sequence_raw(priv, priv->disp.enable_sequence);
 
 	if (rt_data->display_asleep) {
 		r2drm_execute_panel_sequence_raw(priv, priv->disp.resume_sequence);
@@ -2199,7 +2072,6 @@ r2drm_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 	struct drm_crtc_state *crtc_state = crtc->state;
 	struct drm_pending_vblank_event *vb_event = crtc_state->event;
 
-	del_timer(&priv->rt_data.idle_timer);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_GATE_MASK, 0);
 	priv->rt_data.dma_src_valid = false;
@@ -2214,10 +2086,8 @@ r2drm_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 		spin_unlock_irq(&crtc->dev->event_lock);
 	}
 
-	if (!priv->disp.preserve_uboot) {
-		r2drm_dma_pause(priv);
-		r2drm_execute_panel_sequence(priv, priv->disp.disable_sequence);
-	}
+	r2drm_dma_pause(priv);
+	r2drm_execute_panel_sequence_raw(priv, priv->disp.disable_sequence);
 
 	if (!priv->rt_data.display_asleep && priv->disp.sleep_sequence) {
 		r2drm_dma_pause(priv);
@@ -2534,178 +2404,105 @@ r2drm_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct ingenic_slcd_drm *priv = drm_device_get_priv(dev);
 	struct ingenic_slcd_runtime_data *rt_data = &priv->rt_data;
 	struct drm_plane_state *plane_state = pipe->plane.state;
-	struct drm_crtc_state *crtc_state;
 	struct drm_framebuffer *fb = plane_state->fb;
-	dma_addr_t dst;
-	int rotation;
 
-	if (fb) {
-		crtc_state = plane_state->crtc->state;
+	if (!fb) {
+		r2drm_process_crtc_vblank_event(crtc);
+		return;
+	}
 
-		/* Preserve+DMA: prepare directly from the GEM mapping into the
-		 * native-order opaque DMA buffer, skipping the intermediate
-		 * coherent landscape copy. */
-		if (priv->disp.preserve_uboot && !priv->disp.use_pio) {
-			struct drm_rect rects[R2DRM_MAX_DAMAGE_RECTS];
-			const struct drm_rect *dmg;
-			unsigned int nrects = 0;
-			bool no_damage = false;
-			u32 prep_us, tx_us, tot_us;
-			unsigned long stat_flags;
-			u64 t0, t1, t2, t3;
+	if (priv->disp.use_pio) {
+		if (r2drm_copy_framebuffer(priv, fb)) {
+			dev_err_once(priv->dev, "framebuffer copy failed\n");
+			goto event;
+		}
+		r2drm_update_hwdesc_fb_phys(priv, priv->frame_dma);
+		if (r2drm_pio_frame(priv)) {
+			rt_data->panel_sync = false;
+			dev_warn_ratelimited(priv->dev, "pio frame failed\n");
+		} else {
+			rt_data->panel_sync = true;
+		}
+		goto event;
+	}
 
-			if (!rt_data->preserve_switched) {
-				rt_data->preserve_switched = true;
-				dev_info(priv->dev, "first frame skipped, logo kept\n");
-				r2drm_process_crtc_vblank_event(crtc);
-				return;
-			}
+	{
+		struct drm_rect rects[R2DRM_MAX_DAMAGE_RECTS];
+		const struct drm_rect *dmg;
+		unsigned int nrects = 0;
+		bool no_damage = false;
+		u32 prep_us, tx_us, tot_us;
+		unsigned long stat_flags;
+		u64 t0, t1, t2, t3;
 
-			/* Damage clips are in framebuffer coordinates.  The
-			 * iterator yields the full plane when no damage was
-			 * supplied (legacy flips still work) and nothing when
-			 * an explicit, entirely invisible damage set is used. */
-			if (!rt_data->dma_src_valid || !old_plane_state) {
+		if (!rt_data->dma_src_valid || !old_plane_state) {
+			dmg = NULL;
+			rt_data->stat_damage_clips = 0;
+			rt_data->stat_damage_rects = 1;
+			rt_data->stat_damage_area =
+				priv->disp.width * priv->disp.height;
+			rt_data->stat_damage_mode = 0;
+		} else {
+			nrects = r2drm_collect_damage(priv, old_plane_state,
+						      plane_state, rects,
+						      &no_damage);
+			if (nrects) {
+				dmg = rects;
+			} else if (no_damage && rt_data->panel_sync) {
+				spin_lock(&rt_data->stat_lock);
+				rt_data->stat_noop++;
+				spin_unlock(&rt_data->stat_lock);
+				goto event;
+			} else {
 				dmg = NULL;
-				rt_data->stat_damage_clips = 0;
 				rt_data->stat_damage_rects = 1;
 				rt_data->stat_damage_area =
 					priv->disp.width * priv->disp.height;
 				rt_data->stat_damage_mode = 0;
-			} else {
-				nrects = r2drm_collect_damage(priv,
-							      old_plane_state,
-							      plane_state,
-							      rects, &no_damage);
-				if (nrects) {
-					dmg = rects;
-				} else if (no_damage && rt_data->panel_sync) {
-					/* No visible change and the panel already
-					 * shows the shadow: nothing to send. */
-					spin_lock(&rt_data->stat_lock);
-					rt_data->stat_noop++;
-					spin_unlock(&rt_data->stat_lock);
-					r2drm_process_crtc_vblank_event(crtc);
-					return;
-				} else {
-					dmg = NULL;
-					rt_data->stat_damage_rects = 1;
-					rt_data->stat_damage_area =
-						priv->disp.width * priv->disp.height;
-					rt_data->stat_damage_mode = 0;
-				}
 			}
-
-			t0 = ktime_get_ns();
-			if (r2drm_prepare_dma_from_fb(priv, fb, dmg,
-						      dmg ? nrects : 0)) {
-				if (r2drm_copy_framebuffer(priv, fb)) {
-					dev_err_once(priv->dev,
-						     "framebuffer copy failed\n");
-					return;
-				}
-				if (r2drm_prepare_dma_source(priv))
-					return;
-			}
-			rt_data->dma_src_valid = true;
-			t1 = ktime_get_ns();
-			r2drm_update_hwdesc_fb_phys(priv, priv->dma_src_dma);
-			if (r2drm_run_transaction(priv)) {
-				rt_data->panel_sync = false;
-				dev_warn_ratelimited(priv->dev,
-						     "tx: frame not synchronized\n");
-			} else {
-				rt_data->panel_sync = true;
-			}
-			t2 = ktime_get_ns();
-			r2drm_process_crtc_vblank_event(crtc);
-			t3 = ktime_get_ns();
-
-			prep_us = (u32)(t1 - t0) / 1000;
-			tx_us = (u32)(t2 - t1) / 1000;
-			tot_us = (u32)(t3 - t0) / 1000;
-			spin_lock_irqsave(&rt_data->stat_lock, stat_flags);
-			rt_data->stat_frames++;
-			rt_data->stat_prepare_us += prep_us;
-			rt_data->stat_tx_us += tx_us;
-			rt_data->stat_total_us += tot_us;
-			rt_data->stat_last_prepare_us = prep_us;
-			rt_data->stat_last_tx_us = tx_us;
-			rt_data->stat_last_total_us = tot_us;
-			spin_unlock_irqrestore(&rt_data->stat_lock, stat_flags);
-			return;
 		}
 
-		if (r2drm_copy_framebuffer(priv, fb)) {
-			dev_err_once(priv->dev, "framebuffer copy failed\n");
-			return;
-		}
-		dst = priv->frame_dma;
-
-		if (priv->disp.preserve_uboot) {
-			if (!rt_data->preserve_switched) {
-				rt_data->preserve_switched = true;
-				dev_info(priv->dev, "first frame skipped, logo kept\n");
-				r2drm_process_crtc_vblank_event(crtc);
-				return;
+		t0 = ktime_get_ns();
+		if (r2drm_prepare_dma_from_fb(priv, fb, dmg,
+					      dmg ? nrects : 0)) {
+			if (r2drm_copy_framebuffer(priv, fb) ||
+			    r2drm_prepare_dma_source(priv)) {
+				dev_err_once(priv->dev,
+					     "framebuffer preparation failed\n");
+				goto event;
 			}
-			if (priv->disp.use_pio) {
-				r2drm_update_hwdesc_fb_phys(priv, dst);
-				if (r2drm_pio_frame(priv)) {
-					rt_data->panel_sync = false;
-					dev_warn_ratelimited(priv->dev,
-							     "pio frame failed\n");
-				} else {
-					rt_data->panel_sync = true;
-				}
-			} else {
-				if (!r2drm_prepare_dma_source(priv)) {
-					r2drm_update_hwdesc_fb_phys(priv,
-							    priv->dma_src_dma);
-					if (r2drm_run_transaction(priv)) {
-						rt_data->panel_sync = false;
-						dev_warn_ratelimited(priv->dev,
-								     "tx: frame not synchronized\n");
-					} else {
-						rt_data->panel_sync = true;
-					}
-				}
-			}
-			/* Completion is published only after the transfer has
-			 * drained; this is host-transfer completion, not a
-			 * measured panel scanout boundary. */
-			r2drm_process_crtc_vblank_event(crtc);
-			x1000_slcdc_debug(priv->dev, "frame sent to 0x%08x\n", dst);
-			return;
 		}
-
-		r2drm_update_hwdesc_fb_phys(priv, dst);
-
-		if (drm_atomic_crtc_needs_modeset(crtc_state)) {
-			rotation = r2drm_rotation_from_mode(priv, &crtc_state->mode);
-
-			r2drm_dma_pause(priv);
-			r2drm_set_rotation(priv, rotation);
-			r2drm_execute_panel_sequence(priv, priv->disp.enable_sequence);
-
-			rt_data->rotation = rotation;
-			x1000_slcdc_debug(priv->dev, "modeset done\n");
+		rt_data->dma_src_valid = true;
+		t1 = ktime_get_ns();
+		r2drm_update_hwdesc_fb_phys(priv, priv->dma_src_dma);
+		if (r2drm_run_transaction(priv)) {
+			rt_data->panel_sync = false;
+			dev_warn_ratelimited(priv->dev,
+					     "tx: frame not synchronized\n");
+		} else {
+			rt_data->panel_sync = true;
 		}
+		t2 = ktime_get_ns();
+		r2drm_process_crtc_vblank_event(crtc);
+		t3 = ktime_get_ns();
 
-		x1000_slcdc_debug(priv->dev, "display updated, fb addr: 0x%08x\n", dst);
-	} else {
-		x1000_slcdc_debug(priv->dev, "display updated\n");
+		prep_us = (u32)(t1 - t0) / 1000;
+		tx_us = (u32)(t2 - t1) / 1000;
+		tot_us = (u32)(t3 - t0) / 1000;
+		spin_lock_irqsave(&rt_data->stat_lock, stat_flags);
+		rt_data->stat_frames++;
+		rt_data->stat_prepare_us += prep_us;
+		rt_data->stat_tx_us += tx_us;
+		rt_data->stat_total_us += tot_us;
+		rt_data->stat_last_prepare_us = prep_us;
+		rt_data->stat_last_tx_us = tx_us;
+		rt_data->stat_last_total_us = tot_us;
+		spin_unlock_irqrestore(&rt_data->stat_lock, stat_flags);
+		return;
 	}
 
-	if (r2drm_run_transaction(priv)) {
-		rt_data->panel_sync = false;
-		dev_warn_ratelimited(priv->dev, "tx: frame not synchronized\n");
-	} else {
-		rt_data->panel_sync = true;
-	}
+event:
 	r2drm_process_crtc_vblank_event(crtc);
-
-	mod_timer(&rt_data->idle_timer, jiffies + msecs_to_jiffies(100));
 }
 
 static int
@@ -2727,7 +2524,6 @@ r2drm_simple_display_pipe_disable_vblank(struct drm_simple_display_pipe *pipe)
 	regmap_update_bits(priv->map, JZ_REG_LCD_STATE,
 			   JZ_LCD_STATE_EOF_IRQ, 0);
 
-	priv->rt_data.vsync_enabled = false;
 	x1000_slcdc_debug(priv->dev, "HW VSYNC disabled\n");
 }
 
@@ -2862,7 +2658,7 @@ static int r2drm_bind(struct device *dev)
 
 	platform_set_drvdata(pdev, priv);
 
-	if (!r2drm_property_value(dev, "preserve-uboot")) {
+	{
 		struct regulator *vcc = devm_regulator_get(dev, "vcc");
 		struct regulator *vddio = devm_regulator_get(dev, "vddio");
 
@@ -2893,30 +2689,6 @@ static int r2drm_bind(struct device *dev)
 	ret = r2drm_properties_load_examine(priv);
 	if (ret)
 		return ret;
-
-	if (priv->disp.use_te_irq) {
-		unsigned long flags = priv->disp.te_active_low ?
-			IRQF_TRIGGER_FALLING : IRQF_TRIGGER_RISING;
-		priv->rt_data.te_gpio = devm_gpiod_get(priv->dev, "te", GPIOD_IN);
-		if (IS_ERR(priv->rt_data.te_gpio))
-			return dev_err_probe(priv->dev, PTR_ERR(priv->rt_data.te_gpio),
-					     "Failed to get te-gpios\n");
-		else {
-			priv->rt_data.te_irq = gpiod_to_irq(priv->rt_data.te_gpio);
-			ret = devm_request_irq(priv->dev, priv->rt_data.te_irq,
-					       r2drm_te_irq_handler, flags,
-					       "r2drm-te", priv);
-			if (ret) {
-				dev_warn(priv->dev, "TE IRQ request failed: %d\n", ret);
-				priv->rt_data.te_irq = 0;
-			} else {
-				disable_irq_nosync(priv->rt_data.te_irq);
-				priv->rt_data.te_irq_enabled = false;
-				dev_info(priv->dev, "TE IRQ %d registered\n",
-					 priv->rt_data.te_irq);
-			}
-		}
-	}
 
 	ret = r2drm_init_modeset(priv);
 	if (ret)
@@ -2988,6 +2760,7 @@ static int r2drm_bind(struct device *dev)
 		priv->dma_src_cpu = NULL;
 		return -ENOMEM;
 	}
+	memset(priv->dma_src_cpu, 0, priv->frame_size);
 	ret = devm_add_action_or_reset(dev, r2drm_release_dma_src, priv);
 	if (ret)
 		return ret;
@@ -3115,7 +2888,7 @@ static int __maybe_unused r2drm_suspend(struct device *dev)
 		return ret;
 
 	r2drm_controller_disable(priv);
-	r2drm_execute_panel_sequence(priv, priv->disp.sleep_sequence);
+	r2drm_execute_panel_sequence_raw(priv, priv->disp.sleep_sequence);
 	r2drm_poll_busy(priv);
 
 	clk_disable_unprepare(priv->clk_lcd);
@@ -3136,7 +2909,7 @@ static int __maybe_unused r2drm_resume(struct device *dev)
 		return ret;
 	}
 
-	r2drm_execute_panel_sequence(priv, priv->disp.resume_sequence);
+	r2drm_execute_panel_sequence_raw(priv, priv->disp.resume_sequence);
 	r2drm_poll_busy(priv);
 	r2drm_controller_enable(priv);
 

@@ -531,8 +531,6 @@
 
 &slcd {
 	status = "okay";
-	/* New DT-configurable DRM driver: full old-kernel style register setup. */
-	preserve-uboot = <1>;
 	/* DMA is the working transport; PIO remains available via tx_mode=1. */
 	use-pio = <0>;
 	pio-rotation = <270>;
@@ -546,9 +544,6 @@
 	desc-descsize = <0xFF1671DF>;
 	desc-cmd-data = <0x4402A300>;
 	desc-cmd-command = <0x24000001>;
-	/* TE-synchronised submission is deferred until the base DMA
-	 * transaction is proven on the panel. */
-	use-te-irq = <0>;
 	vcc-supply = <&bldo1>;
 	vddio-supply = <&bldo2>;
 	width = <480>;
