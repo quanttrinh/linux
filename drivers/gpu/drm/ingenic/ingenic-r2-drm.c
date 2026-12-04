@@ -193,6 +193,81 @@ struct ingenic_slcd_runtime_data {
 	bool display_asleep;
 };
 
+/* Fixed values for a known board assembly.  DT may omit the raw register and
+ * descriptor values; a board compatible selects the profile. */
+struct r2drm_board {
+	const char *name;
+	u16 width, height;
+	u8 buswidth;
+	u8 bpp_vram, bpp_panel;
+	u16 rotation_default;
+	u16 reported_fps;
+	u32 bus_max_speed;
+	u32 pio_clock;
+	u32 lcd_lpcdr;
+	u32 dma_lpcdr;
+	u32 init_mcfg_new;
+	u32 init_mctrl;
+	u32 hw_mcfg;
+	u32 hw_mctrl;
+	u32 hw_mcfg_new;
+	u32 hw_wtime;
+	u32 hw_tas;
+	u32 hw_lcdc_cfg;
+	u32 hw_lcdc_vat;
+	u32 desc_cpos;
+	u32 desc_descsize;
+	u32 desc_cmd_data;
+	u32 desc_cmd_command;
+	bool use_pio;
+	u16 pio_rotation;
+	bool clkply_active_rising;
+	bool fmt_conv;
+	u8 sequence_format;
+	bool use_te;
+	bool bus_speed_advantage;
+	bool bootloader_init;
+};
+
+static const struct r2drm_board r2drm_r2ii_board = {
+	.name = "hiby,r2ii",
+	.width = 480,
+	.height = 360,
+	.buswidth = 16,
+	.bpp_vram = 32,
+	.bpp_panel = 16,
+	.rotation_default = 0,
+	.reported_fps = 60,
+	.bus_max_speed = 21428571,
+	.pio_clock = 42857143,
+	.lcd_lpcdr = 0x9000000d,
+	.dma_lpcdr = 0x8000000e,
+	.init_mcfg_new = 0x1,
+	.init_mctrl = 0x5,
+	.hw_mcfg = 0x00001400,
+	.hw_mctrl = 0x00000115,
+	.hw_mcfg_new = 0x00004001,
+	.hw_wtime = 0,
+	.hw_tas = 0,
+	.hw_lcdc_cfg = 0,
+	.hw_lcdc_vat = 0,
+	.desc_cpos = 0x2D000000,
+	.desc_descsize = 0xFF1671DF,
+	.desc_cmd_data = 0x4402A300,
+	.desc_cmd_command = 0x24000001,
+	.use_pio = false,
+	.pio_rotation = 270,
+	.clkply_active_rising = false,
+	.fmt_conv = true,
+	.sequence_format = 0,
+	.use_te = false,
+	.bus_speed_advantage = true,
+	/* The full driver-init path needs the panel/bridge reset and power
+	 * sequencing, which is not documented yet.  Keep the bootloader's
+	 * initialized panel and take over the framebuffer. */
+	.bootloader_init = true,
+};
+
 struct ingenic_slcd_display {
 	u16 width;
 	u16 height;
@@ -265,6 +340,7 @@ struct ingenic_slcd_drm {
 	// Driver internals
 	struct ingenic_slcd_runtime_data rt_data;
 	struct ingenic_slcd_display disp;
+	const struct r2drm_board *board;
 
 	// DRM stuff
 	struct drm_device drm;
@@ -1052,13 +1128,22 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 
 	unsigned int vals[2];
 
+#define R2DRM_FIELD(field, prop) \
+	do { \
+		if (priv->board) \
+			disp->field = priv->board->field; \
+		else \
+			disp->field = r2drm_property_value(dev, prop); \
+	} while (0)
+
+
 	if (!dev_fwnode(dev)) {
 		dev_err(dev, "Missing platform data or properties\n");
 		return -EINVAL;
 	}
 
-	disp->width = r2drm_property_value(dev, "width");
-	disp->height = r2drm_property_value(dev, "height");
+	R2DRM_FIELD(width, "width");
+	R2DRM_FIELD(height, "height");
 
 	vals[0] = disp->width;
 	vals[1] = disp->height;
@@ -1072,7 +1157,7 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 		}
 	}
 
-	disp->buswidth = r2drm_property_value(dev, "buswidth");
+	R2DRM_FIELD(buswidth, "buswidth");
 
 	switch (disp->buswidth) {
 	case 8:
@@ -1083,7 +1168,7 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	disp->bpp_vram = r2drm_property_value(dev, "bpp-vram");
+	R2DRM_FIELD(bpp_vram, "bpp-vram");
 
 	switch (disp->bpp_vram) {
 	case 16:
@@ -1099,7 +1184,7 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	disp->bpp_panel = r2drm_property_value(dev, "bpp-panel");
+	R2DRM_FIELD(bpp_panel, "bpp-panel");
 
 	switch (disp->bpp_panel) {
 	case 8:
@@ -1122,8 +1207,8 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	disp->rotation_default = r2drm_property_value(dev, "rotation-default");
-	disp->reported_fps = r2drm_property_value(dev, "reported-fps");
+	R2DRM_FIELD(rotation_default, "rotation-default");
+	R2DRM_FIELD(reported_fps, "reported-fps");
 
 	if (!disp->reported_fps)
 		disp->reported_fps = 60;
@@ -1135,39 +1220,40 @@ static int r2drm_properties_load_examine(struct ingenic_slcd_drm *priv)
 
 	rt_data->rotation = -1;
 
-	disp->use_te = r2drm_property_value(dev, "use-te");
-	disp->bus_speed_advantage = r2drm_property_value(dev, "bus-speed-advantage");
+	R2DRM_FIELD(use_te, "use-te");
+	R2DRM_FIELD(bus_speed_advantage, "bus-speed-advantage");
 
-	disp->bus_max_speed = r2drm_property_value(dev, "bus-max-speed");
-	disp->pio_clock = r2drm_property_value(dev, "pio-clock");
-	disp->lcd_lpcdr = r2drm_property_value(dev, "lcd-lpcdr");
-	disp->dma_lpcdr = r2drm_property_value(dev, "dma-lpcdr");
-	disp->init_mcfg_new = r2drm_property_value(dev, "init-mcfg-new");
-	disp->init_mctrl = r2drm_property_value(dev, "init-mctrl");
-	disp->use_pio = r2drm_property_value(dev, "use-pio");
-	disp->pio_rotation = r2drm_property_value(dev, "pio-rotation");
+	R2DRM_FIELD(bus_max_speed, "bus-max-speed");
+	R2DRM_FIELD(pio_clock, "pio-clock");
+	R2DRM_FIELD(lcd_lpcdr, "lcd-lpcdr");
+	R2DRM_FIELD(dma_lpcdr, "dma-lpcdr");
+	R2DRM_FIELD(init_mcfg_new, "init-mcfg-new");
+	R2DRM_FIELD(init_mctrl, "init-mctrl");
+	R2DRM_FIELD(use_pio, "use-pio");
+	R2DRM_FIELD(pio_rotation, "pio-rotation");
 
-	disp->hw_mcfg = r2drm_property_value(dev, "hw-mcfg");
-	disp->hw_mctrl = r2drm_property_value(dev, "hw-mctrl");
-	disp->hw_mcfg_new = r2drm_property_value(dev, "hw-mcfg-new");
-	disp->hw_wtime = r2drm_property_value(dev, "hw-wtime");
-	disp->hw_tas = r2drm_property_value(dev, "hw-tas");
-	disp->hw_lcdc_cfg = r2drm_property_value(dev, "hw-lcdc-cfg");
-	disp->hw_lcdc_vat = r2drm_property_value(dev, "hw-lcdc-vat");
+	R2DRM_FIELD(hw_mcfg, "hw-mcfg");
+	R2DRM_FIELD(hw_mctrl, "hw-mctrl");
+	R2DRM_FIELD(hw_mcfg_new, "hw-mcfg-new");
+	R2DRM_FIELD(hw_wtime, "hw-wtime");
+	R2DRM_FIELD(hw_tas, "hw-tas");
+	R2DRM_FIELD(hw_lcdc_cfg, "hw-lcdc-cfg");
+	R2DRM_FIELD(hw_lcdc_vat, "hw-lcdc-vat");
 
-	disp->desc_cpos = r2drm_property_value(dev, "desc-cpos");
-	disp->desc_descsize = r2drm_property_value(dev, "desc-descsize");
-	disp->desc_cmd_data = r2drm_property_value(dev, "desc-cmd-data");
-	disp->desc_cmd_command = r2drm_property_value(dev, "desc-cmd-command");
-	disp->clkply_active_rising = r2drm_property_value(dev, "clkply-active-rising");
-	disp->fmt_conv = r2drm_property_value(dev, "fmt-conv");
+	R2DRM_FIELD(desc_cpos, "desc-cpos");
+	R2DRM_FIELD(desc_descsize, "desc-descsize");
+	R2DRM_FIELD(desc_cmd_data, "desc-cmd-data");
+	R2DRM_FIELD(desc_cmd_command, "desc-cmd-command");
+	R2DRM_FIELD(clkply_active_rising, "clkply-active-rising");
+	R2DRM_FIELD(fmt_conv, "fmt-conv");
 
 
 	// Sequence format:
 	// 0 - (Default) No conversion, clipped to bus width. e.g. 0x2c -> 0x2c
 	// 1 - 16bit to 2x8bit, big endian. e.g. 0x2c00 -> 0x2c 0x00 (such as NT35510 and R61509V)
 	// 2 - 16bit to 2x8bit, little endian. e.g. 0x2c00 -> 0x00 0x2c
-	disp->sequence_format = r2drm_property_value(dev, "sequence-format");
+	R2DRM_FIELD(sequence_format, "sequence-format");
+#undef R2DRM_FIELD
 
 	r2drm_property_array_value(dev, "init-sequence", &disp->init_sequence, NULL);
 	r2drm_property_array_value(dev, "sleep-sequence", &disp->sleep_sequence, NULL);
@@ -1266,6 +1352,16 @@ static int r2drm_configure_hardware(struct ingenic_slcd_drm *priv)
 	if (ret) {
 		dev_err(priv->dev, "Unable to start SLCDC clock\n");
 		return ret;
+	}
+
+	if (priv->board && priv->board->bootloader_init) {
+		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
+				   JZ_SLCD_MCTRL_NOT_USE_TE,
+				   JZ_SLCD_MCTRL_NOT_USE_TE);
+		priv->rt_data.in_dma_mode = true;
+		priv->rt_data.dma_running = true;
+		dev_info(priv->dev, "using bootloader panel init\n");
+		return 0;
 	}
 
 	r2drm_set_clock_rate(priv,
@@ -2038,20 +2134,11 @@ r2drm_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct drm_display_mode *mode = &crtc_state->mode;
 
 	dma_addr_t dst = 0;
-	int rotation;
 
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_GATE_MASK, 0);
 	rt_data->dma_src_valid = false;
 	rt_data->panel_sync = false;
-
-	r2drm_dma_pause(priv);
-	rotation = r2drm_rotation_from_mode(priv, mode);
-	if (rt_data->rotation != rotation) {
-		r2drm_set_rotation(priv, rotation);
-		rt_data->rotation = rotation;
-	}
-	r2drm_execute_panel_sequence_raw(priv, priv->disp.enable_sequence);
 
 	if (rt_data->display_asleep) {
 		r2drm_execute_panel_sequence_raw(priv, priv->disp.resume_sequence);
@@ -2655,6 +2742,7 @@ static int r2drm_bind(struct device *dev)
 	priv->dev = dev;
 	disp = &priv->disp;
 	drm = &priv->drm;
+	priv->board = of_device_get_match_data(dev);
 
 	platform_set_drvdata(pdev, priv);
 
@@ -2921,7 +3009,8 @@ static int __maybe_unused r2drm_resume(struct device *dev)
 static SIMPLE_DEV_PM_OPS(r2drm_pm_ops, r2drm_suspend, r2drm_resume);
 
 static const struct of_device_id r2drm_of_match[] = {
-	{ .compatible = "ingenic,x1000-slcd" },
+	{ .compatible = "hiby,r2ii", .data = &r2drm_r2ii_board },
+	{ .compatible = "ingenic,x1000-slcd", .data = NULL },
 	{ /* sentinel */ },
 };
 MODULE_DEVICE_TABLE(of, r2drm_of_match);

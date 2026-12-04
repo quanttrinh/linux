@@ -37,9 +37,7 @@
 		framebuffer@2200000 {
 			compatible = "simple-framebuffer";
 			reg = <0x2200000 0x152000>; /* 1384448 bytes = 480*360*4*2 + 48 */
-			width = <480>;
-			height = <360>;
-			stride = <1920>;
+							stride = <1920>;
 			format = "a8r8g8b8";
 		};
 	};
@@ -530,42 +528,14 @@
 };
 
 &slcd {
+	compatible = "hiby,r2ii", "ingenic,x1000-slcd";
 	status = "okay";
-	/* DMA is the working transport; PIO remains available via tx_mode=1. */
-	use-pio = <0>;
-	pio-rotation = <270>;
-	fmt-conv = <1>;
-	hw-mcfg = <0x00001400>;
-	hw-mctrl = <0x00000115>;
-	hw-mcfg-new = <0x00004001>;
-	hw-wtime = <0x00000000>;
-	hw-tas = <0x00000000>;
-	desc-cpos = <0x2D000000>;
-	desc-descsize = <0xFF1671DF>;
-	desc-cmd-data = <0x4402A300>;
-	desc-cmd-command = <0x24000001>;
 	vcc-supply = <&bldo1>;
 	vddio-supply = <&bldo2>;
-	width = <480>;
-	height = <360>;
-	buswidth = <16>;
-	bpp-vram = <32>;
-	bpp-panel = <16>;
-	bus-speed-advantage = <1>;
-	/* Stock U-Boot leaves LPCDR at MPLL/14 = 42.857 MHz (bus 21.43 MHz). */
-	bus-max-speed = <21428571>;
 	ingenic,cgu = <&cgu>;
 	assigned-clocks = <&cgu X1000_CLK_LCD>;
 	assigned-clock-parents = <&cgu X1000_CLK_MPLL>;
 	assigned-clock-rates = <42857143>;
-	/* Keep the command interface at the stock clock during panel init. */
-	pio-clock = <42857143>;
-	lcd-lpcdr = <0x9000000d>;
-	/* Known-working DMA rate with opaque alpha; tune via sysfs. */
-	dma-lpcdr = <0x8000000e>;
-	/* Working init bus mode: 16-bit, no format conversion. */
-	init-mcfg-new = <0x1>;
-	init-mctrl = <0x5>;
 	/* SSD2805 bridge and LMS245DC08 panel power-on sequence. */
 	init-sequence = /bits/ 16 <
 		1 0xb900 2 0x0000 1 0xba00 2 0x2701 1 0xb900 2 0x0100 3 0x000a 1 0xd600
