@@ -70,10 +70,10 @@
 
 #include <linux/regmap.h>
 
+#include <drm/drm_modes.h>
+
 /* Fallback PIO clock (4.6875 MHz) when the DT property is absent. */
 #define INGENIC_SLCD_DEFAULT_PIO_CLK_HZ	4687500
-/* Default reported frame rate when the DT property is absent. */
-#define INGENIC_SLCD_DEFAULT_FPS	60
 /* Default panel memory-write command (MIPI DCS 0x2c). */
 #define INGENIC_SLCD_CMD_MEMORY_WRITE	0x2c
 /* Settle delay after panel reset, before the init sequence runs. */
@@ -179,7 +179,9 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	struct ingenic_slcd_runtime_data *rt_data = &priv->rt_data;
 	struct ingenic_slcd_display *disp = &priv->disp;
 	struct device *dev = priv->dev;
+	struct drm_display_mode panel_mode;
 	unsigned int vals[2];
+	u32 bus_flags;
 	int ret;
 	int i;
 
@@ -188,8 +190,20 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	disp->width = ingenic_slcd_property_value(dev, "ingenic,width");
-	disp->height = ingenic_slcd_property_value(dev, "ingenic,height");
+	ret = of_get_drm_panel_display_mode(dev->of_node, &panel_mode,
+					    &bus_flags);
+	if (ret) {
+		dev_err(dev, "Missing or invalid panel-timing\n");
+		return ret;
+	}
+
+	disp->width = panel_mode.hdisplay;
+	disp->height = panel_mode.vdisplay;
+	disp->reported_fps = drm_mode_vrefresh(&panel_mode);
+	if (disp->reported_fps < 2) {
+		dev_err(dev, "panel-timing has an invalid refresh rate\n");
+		return -EINVAL;
+	}
 
 	vals[0] = disp->width;
 	vals[1] = disp->height;
@@ -267,13 +281,6 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	}
 	}
 
-	disp->reported_fps =
-		ingenic_slcd_property_value(dev, "ingenic,reported-fps");
-
-	if (!disp->reported_fps) {
-		disp->reported_fps = INGENIC_SLCD_DEFAULT_FPS;
-	}
-
 	disp->use_te = device_property_read_bool(dev, "ingenic,use-te");
 	disp->bus_speed_advantage =
 		device_property_read_bool(dev, "ingenic,bus-speed-advantage");
@@ -290,10 +297,10 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	disp->dc_command_high =
 		device_property_read_bool(dev, "ingenic,dc-command-high");
 
-	disp->bus_max_speed =
-		ingenic_slcd_property_value(dev, "ingenic,bus-max-speed");
-	disp->pio_clock =
-		ingenic_slcd_property_value(dev, "ingenic,pio-clock");
+	disp->bus_clock_hz =
+		ingenic_slcd_property_value(dev, "ingenic,bus-clock-frequency");
+	disp->pio_clock_hz =
+		ingenic_slcd_property_value(dev, "ingenic,pio-clock-frequency");
 	disp->pio_rotation =
 		ingenic_slcd_property_value(dev, "ingenic,pio-rotation");
 
@@ -384,6 +391,10 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 		return ret;
 	}
 
+	clk_rate = disp->pio_clock_hz ?
+		disp->pio_clock_hz : INGENIC_SLCD_DEFAULT_PIO_CLK_HZ;
+	ingenic_slcd_set_clock_rate(priv, clk_rate, "init");
+
 	if (disp->bootloader_init) {
 		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 				   JZ_SLCD_MCTRL_NOT_USE_TE,
@@ -393,10 +404,6 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 		dev_info(priv->dev, "using bootloader panel init\n");
 		return 0;
 	}
-
-	clk_rate = disp->pio_clock ?
-		disp->pio_clock : INGENIC_SLCD_DEFAULT_PIO_CLK_HZ;
-	ingenic_slcd_set_clock_rate(priv, clk_rate, "init");
 
 	ingenic_slcd_quick_disable(priv);
 	ingenic_slcd_poll_busy(priv);
@@ -498,328 +505,6 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 		 cfg, vat, mcfg, mctrl, mcfg_new);
 	return 0;
 }
-
-/* Native XRGB8888 (masked to RGB888) over PIO. */
-
-/* Build the exact word stream PIO would emit, for the DMA source. */
-
-static ssize_t ingenic_slcd_sysfs_set_pio_fill(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	unsigned long val;
-	int err;
-
-	err = kstrtoul(buf, 0, &val);
-	if (err) {
-		return err;
-	}
-
-	err = ingenic_slcd_pio_fill(priv, (u32)val);
-	if (err) {
-		return err;
-	}
-
-	return count;
-}
-
-static ssize_t ingenic_slcd_sysfs_set_pio_rotation(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	unsigned long val;
-	int err;
-
-	err = kstrtoul(buf, 0, &val);
-	if (err) {
-		return err;
-	}
-	if (val % 90 || val >= 360) {
-		return -EINVAL;
-	}
-	priv->disp.pio_rotation = val;
-	return count;
-}
-
-static ssize_t ingenic_slcd_sysfs_show_pio_rotation(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-
-	return sprintf(buf, "%u\n", priv->disp.pio_rotation);
-}
-
-static ssize_t ingenic_slcd_sysfs_set_tx_mode(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	unsigned long val;
-	int err;
-
-	err = kstrtoul(buf, 0, &val);
-	if (err) {
-		return err;
-	}
-	if (val > 1) {
-		return -EINVAL;
-	}
-	priv->disp.use_pio = val;
-	return count;
-}
-
-static ssize_t ingenic_slcd_sysfs_show_tx_mode(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-
-	return sprintf(buf, "%u\n", priv->disp.use_pio ? 1 : 0);
-}
-
-static ssize_t ingenic_slcd_sysfs_show_gpio(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	struct ingenic_slcd_display *disp = &priv->disp;
-
-	return sprintf(buf, "reset=%d rd=%d\n",
-		disp->gpio_reset ? gpiod_get_value(disp->gpio_reset) : -1,
-		disp->gpio_rd ? gpiod_get_value(disp->gpio_rd) : -1);
-}
-
-static ssize_t ingenic_slcd_sysfs_show_tx_stats(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
-	unsigned long flags;
-	u64 frames, prep_total, tx_total, total_total, n;
-	u64 eof_ok, eof_timeouts, eof_early, noop;
-	u64 cache_hits, cache_misses, cache_evict;
-	u32 last_prepare, last_tx, last_total;
-	u32 prep_vmap, prep_loop, prep_sync, eof_us;
-	u32 damage_clips, damage_rects, damage_area, damage_mode;
-	int completion_mode, panel_sync, idle_gate, display_asleep;
-
-	spin_lock_irqsave(&rt->stat_lock, flags);
-	frames = rt->stat_frames;
-	prep_total = rt->stat_prepare_us;
-	tx_total = rt->stat_tx_us;
-	total_total = rt->stat_total_us;
-	last_prepare = rt->stat_last_prepare_us;
-	last_tx = rt->stat_last_tx_us;
-	last_total = rt->stat_last_total_us;
-	prep_vmap = rt->stat_prep_vmap_us;
-	prep_loop = rt->stat_prep_loop_us;
-	prep_sync = rt->stat_prep_sync_us;
-	completion_mode = rt->completion_mode;
-	eof_ok = rt->stat_eof_ok;
-	eof_timeouts = rt->stat_eof_timeouts;
-	eof_early = rt->stat_eof_early;
-	eof_us = rt->stat_eof_us;
-	panel_sync = rt->panel_sync;
-	damage_clips = rt->stat_damage_clips;
-	damage_rects = rt->stat_damage_rects;
-	damage_area = rt->stat_damage_area;
-	damage_mode = rt->stat_damage_mode;
-	noop = rt->stat_noop;
-	idle_gate = rt->idle_gate;
-	cache_hits = rt->stat_cache_hits;
-	cache_misses = rt->stat_cache_misses;
-	cache_evict = rt->stat_cache_evict;
-	display_asleep = rt->display_asleep;
-	spin_unlock_irqrestore(&rt->stat_lock, flags);
-
-	n = frames ? frames : 1;
-
-	return sprintf(buf,
-		"frames=%llu\n"
-		"last_prepare_us=%u\n"
-		"last_tx_us=%u\n"
-		"last_total_us=%u\n"
-		"avg_prepare_us=%llu\n"
-		"avg_tx_us=%llu\n"
-		"avg_total_us=%llu\n"
-		"prep_vmap_us=%u\n"
-		"prep_loop_us=%u\n"
-		"prep_sync_us=%u\n"
-		"completion_mode=%d\n"
-		"eof_ok=%llu\n"
-		"eof_timeouts=%llu\n"
-		"eof_early=%llu\n"
-		"eof_us=%u\n"
-		"panel_sync=%d\n"
-		"damage_clips=%u\n"
-		"damage_rects=%u\n"
-		"damage_area=%u\n"
-		"damage_mode=%u\n"
-		"noop=%llu\n"
-		"idle_gate=%d\n"
-		"cache_hits=%llu\n"
-		"cache_misses=%llu\n"
-		"cache_evict=%llu\n"
-		"display_asleep=%d\n",
-		frames,
-		last_prepare, last_tx, last_total,
-		div_u64(prep_total, n),
-		div_u64(tx_total, n),
-		div_u64(total_total, n),
-		prep_vmap, prep_loop, prep_sync,
-		completion_mode,
-		eof_ok,
-		eof_timeouts,
-		eof_early,
-		eof_us,
-		panel_sync,
-		damage_clips, damage_rects, damage_area, damage_mode,
-		noop,
-		idle_gate,
-		cache_hits,
-		cache_misses,
-		cache_evict,
-		display_asleep);
-}
-
-static ssize_t ingenic_slcd_sysfs_show_completion_mode(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-
-	return sprintf(buf, "%d\n", priv->rt_data.completion_mode);
-}
-
-static ssize_t ingenic_slcd_sysfs_set_completion_mode(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	unsigned long val;
-	int err;
-
-	err = kstrtoul(buf, 0, &val);
-	if (err) {
-		return err;
-	}
-	if (val > 1) {
-		return -EINVAL;
-	}
-	priv->rt_data.completion_mode = val;
-	return count;
-}
-
-static ssize_t ingenic_slcd_sysfs_show_idle_gate(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-
-	return sprintf(buf, "%d\n", priv->rt_data.idle_gate);
-}
-
-static ssize_t ingenic_slcd_sysfs_set_idle_gate(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	unsigned long val;
-	int err;
-
-	err = kstrtoul(buf, 0, &val);
-	if (err) {
-		return err;
-	}
-	if (val > 1) {
-		return -EINVAL;
-	}
-	priv->rt_data.idle_gate = val;
-	if (!val) {
-		regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
-				   JZ_SLCD_MCTRL_GATE_MASK, 0);
-	}
-	return count;
-}
-
-static ssize_t ingenic_slcd_sysfs_show_panel_power(struct device *dev,
-		struct device_attribute *attr, char *buf)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-
-	return sprintf(buf, "%d\n", priv->rt_data.display_asleep ? 0 : 1);
-}
-
-static ssize_t ingenic_slcd_sysfs_set_panel_power(struct device *dev,
-		struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
-	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
-	unsigned long val;
-	int err;
-
-	err = kstrtoul(buf, 0, &val);
-	if (err) {
-		return err;
-	}
-	if (val > 1) {
-		return -EINVAL;
-	}
-
-	mutex_lock(&priv->tx_lock);
-	if (!val && !rt->display_asleep && priv->disp.sleep_sequence.count) {
-		ingenic_slcd_dma_pause(priv);
-		ingenic_slcd_sequence_execute(priv, &priv->disp.sleep_sequence);
-		rt->display_asleep = true;
-		rt->dma_src_valid = false;
-		rt->panel_sync = false;
-	} else if (val && rt->display_asleep &&
-		   priv->disp.resume_sequence.count) {
-		ingenic_slcd_sequence_execute(priv,
-					      &priv->disp.resume_sequence);
-		rt->display_asleep = false;
-		rt->dma_src_valid = false;
-		rt->panel_sync = false;
-	}
-	mutex_unlock(&priv->tx_lock);
-	return count;
-}
-
-static struct device_attribute dev_attr_gpio_state =
-	__ATTR(gpio_state, 0444, ingenic_slcd_sysfs_show_gpio, NULL);
-static struct device_attribute dev_attr_pio_fill =
-	__ATTR(pio_fill, 0200, NULL, ingenic_slcd_sysfs_set_pio_fill);
-static struct device_attribute dev_attr_tx_mode =
-	__ATTR(tx_mode, 0644,
-	       ingenic_slcd_sysfs_show_tx_mode,
-	       ingenic_slcd_sysfs_set_tx_mode);
-static struct device_attribute dev_attr_pio_rotation =
-	__ATTR(pio_rotation, 0644,
-	       ingenic_slcd_sysfs_show_pio_rotation,
-	       ingenic_slcd_sysfs_set_pio_rotation);
-static struct device_attribute dev_attr_tx_stats =
-	__ATTR(tx_stats, 0444, ingenic_slcd_sysfs_show_tx_stats, NULL);
-static struct device_attribute dev_attr_completion_mode =
-	__ATTR(completion_mode, 0644,
-	       ingenic_slcd_sysfs_show_completion_mode,
-	       ingenic_slcd_sysfs_set_completion_mode);
-static struct device_attribute dev_attr_idle_gate =
-	__ATTR(idle_gate, 0644,
-	       ingenic_slcd_sysfs_show_idle_gate,
-	       ingenic_slcd_sysfs_set_idle_gate);
-static struct device_attribute dev_attr_panel_power =
-	__ATTR(panel_power, 0644,
-	       ingenic_slcd_sysfs_show_panel_power,
-	       ingenic_slcd_sysfs_set_panel_power);
-
-static struct attribute *ingenic_slcd_device_attrs[] = {
-	&dev_attr_gpio_state.attr,
-	&dev_attr_pio_fill.attr,
-	&dev_attr_tx_mode.attr,
-	&dev_attr_pio_rotation.attr,
-	&dev_attr_tx_stats.attr,
-	&dev_attr_completion_mode.attr,
-	&dev_attr_idle_gate.attr,
-	&dev_attr_panel_power.attr,
-	NULL,
-};
-
-static const struct attribute_group ingenic_slcd_device_attr_group = {
-	.attrs = ingenic_slcd_device_attrs,
-};
 
 static const u64 ingenic_slcd_format_modifiers[] = {
 	DRM_FORMAT_MOD_LINEAR,
@@ -989,11 +674,11 @@ ingenic_slcd_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 	}
 
 	if (priv->disp.use_pio) {
-		if (ingenic_slcd_copy_framebuffer(priv, fb)) {
-			dev_err_once(priv->dev, "framebuffer copy failed\n");
+		if (ingenic_slcd_prepare_dma_from_fb(priv, fb, NULL, 0)) {
+			dev_err_once(priv->dev, "framebuffer prep failed\n");
 			goto event;
 		}
-		ingenic_slcd_update_hwdesc_fb_phys(priv, priv->frame_dma);
+		rt_data->dma_src_valid = true;
 		if (ingenic_slcd_pio_frame(priv)) {
 			rt_data->panel_sync = false;
 			dev_warn_ratelimited(priv->dev, "pio frame failed\n");
@@ -1042,13 +727,10 @@ ingenic_slcd_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
 
 		t0 = ktime_get_ns();
 		if (ingenic_slcd_prepare_dma_from_fb(priv, fb, dmg,
-						     dmg ? nrects : 0)) {
-			if (ingenic_slcd_copy_framebuffer(priv, fb) ||
-			    ingenic_slcd_prepare_dma_source(priv)) {
-				dev_err_once(priv->dev,
-					     "framebuffer prep failed\n");
-				goto event;
-			}
+						     dmg ? nrects : 0) &&
+		    ingenic_slcd_prepare_dma_from_fb(priv, fb, NULL, 0)) {
+			dev_err_once(priv->dev, "framebuffer prep failed\n");
+			goto event;
 		}
 		rt_data->dma_src_valid = true;
 		t1 = ktime_get_ns();
@@ -1320,14 +1002,7 @@ static int ingenic_slcd_bind(struct device *dev)
 		return -ENOMEM;
 	}
 
-	priv->frame_pitch = disp->width * (disp->bpp_vram / 8);
-	priv->frame_size = priv->frame_pitch * disp->height;
-	priv->frame_cpu = dmam_alloc_coherent(dev, priv->frame_size,
-					      &priv->frame_dma, GFP_KERNEL);
-	if (!priv->frame_cpu) {
-		dev_err(dev, "Failed to allocate coherent frame buffer\n");
-		return -ENOMEM;
-	}
+	priv->frame_size = (size_t)disp->width * disp->height * sizeof(u32);
 	/*
 	 * Cached, physically contiguous source buffer with streaming DMA
 	 * mapping.  Coherent allocations are uncached on this MIPS port and
@@ -1364,8 +1039,8 @@ static int ingenic_slcd_bind(struct device *dev)
 	if (ret) {
 		return ret;
 	}
-	dev_info(dev, "frame 0x%08x dma-src 0x%08x (%zu bytes, cached), descriptors 0x%08x\n",
-		 (u32)priv->frame_dma, (u32)priv->dma_src_dma, priv->frame_size,
+	dev_info(dev, "dma-src 0x%08x (%zu bytes, cached), descriptors 0x%08x\n",
+		 (u32)priv->dma_src_dma, priv->frame_size,
 		 (u32)priv->dma_hwdescs_phys);
 
 	ingenic_slcd_configure_hwdesc(priv);
@@ -1389,11 +1064,7 @@ static int ingenic_slcd_bind(struct device *dev)
 		goto err_devclk_disable;
 	}
 
-	ret = sysfs_create_group(&dev->kobj, &ingenic_slcd_device_attr_group);
-	if (ret) {
-		dev_err(dev, "Failed to register sysfs files\n");
-		goto err_devclk_disable;
-	}
+	ingenic_slcd_debugfs_init(priv);
 
 	drm_fbdev_generic_setup(drm, 0);
 
@@ -1432,6 +1103,7 @@ static void ingenic_slcd_unbind(struct device *dev)
 	struct ingenic_slcd_display *disp = &priv->disp;
 
 	cancel_delayed_work_sync(&priv->hotplug_work);
+	ingenic_slcd_debugfs_remove(priv);
 
 	mutex_lock(&priv->fb_cache_lock);
 	ingenic_slcd_fb_cache_release(priv);

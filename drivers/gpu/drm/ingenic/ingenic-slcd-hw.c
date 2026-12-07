@@ -174,7 +174,7 @@ void ingenic_slcd_set_pio_mode(struct ingenic_slcd_drm *priv)
 	 * Reduce clock speed when PIO mode.
 	 * See the comments in ingenic_slcd_configure_hardware() for reason.
 	 */
-	rate = priv->disp.pio_clock;
+	rate = priv->disp.pio_clock_hz;
 	if (!rate) {
 		rate = SLCD_DEFAULT_PIO_CLOCK_HZ;
 	}
@@ -215,7 +215,7 @@ static void ingenic_slcd_set_dma_mode(struct ingenic_slcd_drm *priv)
 	 * Peripheral clock speed is double of bus speed.
 	 * See X1000_PM.pdf p.87.
 	 */
-	ingenic_slcd_set_clock_rate(priv, priv->disp.bus_max_speed * 2, "DMA");
+	ingenic_slcd_set_clock_rate(priv, priv->disp.bus_clock_hz * 2, "DMA");
 
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_NOT_USE_TE,

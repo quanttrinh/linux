@@ -269,7 +269,9 @@ int ingenic_slcd_pio_fill(struct ingenic_slcd_drm *priv, u32 color)
 
 int ingenic_slcd_pio_frame(struct ingenic_slcd_drm *priv)
 {
-	const u32 *src = priv->frame_cpu;
+	const u32 *src = priv->dma_src_cpu;
+	unsigned int pixels = (unsigned int)priv->disp.width *
+			      priv->disp.height;
 	unsigned int i;
 	int ret = 0;
 
@@ -286,46 +288,12 @@ int ingenic_slcd_pio_frame(struct ingenic_slcd_drm *priv)
 	ingenic_slcd_pio_set_window(priv);
 
 	ingenic_slcd_pio_write_command(priv, INGENIC_SLCD_PIO_CMD_MEMWRITE);
-	{
-		unsigned int W = priv->disp.width;
-		unsigned int H = priv->disp.height;
-		unsigned int rot = priv->disp.pio_rotation % 360;
-		unsigned int ow = (rot == 90 || rot == 270) ? H : W;
-		unsigned int oh = (rot == 90 || rot == 270) ? W : H;
-
-		for (i = 0; i < ow * oh; i++) {
-			unsigned int ox = i % ow;
-			unsigned int oy = i / ow;
-			unsigned int sx, sy;
-			u32 p;
-
-			switch (rot) {
-			case 90: {
-				sx = oy;
-				sy = H - 1 - ox;
-				break;
-			}
-			case 180: {
-				sx = W - 1 - ox;
-				sy = H - 1 - oy;
-				break;
-			}
-			case 270: {
-				sx = W - 1 - oy;
-				sy = ox;
-				break;
-			}
-			default: {
-				sx = ox;
-				sy = oy;
-				break;
-			}
-			}
-			p = src[sy * W + sx] & INGENIC_SLCD_RGB_MASK;
-			if (ingenic_slcd_pio_write_data_fast(priv, p)) {
-				ret = -ETIMEDOUT;
-				break;
-			}
+	for (i = 0; i < pixels; i++) {
+		if (ingenic_slcd_pio_write_data_fast(priv,
+						     src[i] &
+						     INGENIC_SLCD_RGB_MASK)) {
+			ret = -ETIMEDOUT;
+			break;
 		}
 	}
 	if (!ret) {

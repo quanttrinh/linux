@@ -46,19 +46,14 @@ properties:
   vddio-supply:
     description: Display assembly I/O supply.
 
-  ingenic,width:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    minimum: 32
-    maximum: 1024
-    multipleOf: 4
-    description: Native panel width in pixels.
+  width-mm:
+    description: Physical panel width in millimetres.
 
-  ingenic,height:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    minimum: 32
-    maximum: 1024
-    multipleOf: 4
-    description: Native panel height in pixels.
+  height-mm:
+    description: Physical panel height in millimetres.
+
+  panel-timing:
+    $ref: /schemas/display/panel/panel-timing.yaml#
 
   ingenic,bus-width:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -75,16 +70,11 @@ properties:
     enum: [8, 16, 24]
     description: Panel-side pixel width.
 
-  ingenic,reported-fps:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    minimum: 1
-    description: Frames per second advertised to DRM.
-
-  ingenic,bus-max-speed:
+  ingenic,bus-clock-frequency:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Maximum command/data bus clock in Hz.
 
-  ingenic,pio-clock:
+  ingenic,pio-clock-frequency:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: PIO clock in Hz used during panel sequences.
 
@@ -175,13 +165,14 @@ required:
   - interrupts
   - clocks
   - clock-names
-  - ingenic,width
-  - ingenic,height
+  - width-mm
+  - height-mm
+  - panel-timing
   - ingenic,bus-width
   - ingenic,bpp-vram
   - ingenic,bpp-panel
-  - ingenic,bus-max-speed
-  - ingenic,pio-clock
+  - ingenic,bus-clock-frequency
+  - ingenic,pio-clock-frequency
 
 additionalProperties: false
 
@@ -196,14 +187,26 @@ examples:
         clocks = <&cgu 15>;
         clock-names = "lcd";
 
-        ingenic,width = <480>;
-        ingenic,height = <360>;
+        width-mm = <127>;
+        height-mm = <95>;
         ingenic,bus-width = <16>;
         ingenic,bpp-vram = <32>;
         ingenic,bpp-panel = <16>;
-        ingenic,bus-max-speed = <21428571>;
-        ingenic,pio-clock = <42857143>;
+        ingenic,bus-clock-frequency = <20000000>;
+        ingenic,pio-clock-frequency = <42857143>;
         ingenic,bootloader-init;
+
+        panel-timing {
+            clock-frequency = <10368000>;
+            hactive = <480>;
+            vactive = <360>;
+            hfront-porch = <0>;
+            hback-porch = <0>;
+            hsync-len = <0>;
+            vfront-porch = <0>;
+            vback-porch = <0>;
+            vsync-len = <0>;
+        };
 
         hiby,init-sequence = <
             INGENIC_SLCD_SEQ_COMMAND16 0x1100

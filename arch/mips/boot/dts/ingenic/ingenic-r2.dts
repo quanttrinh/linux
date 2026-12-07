@@ -534,21 +534,31 @@
 	status = "okay";
 	assigned-clocks = <&cgu X1000_CLK_LCD>;
 	assigned-clock-parents = <&cgu X1000_CLK_MPLL>;
-	assigned-clock-rates = <42857143>;
 
-	ingenic,width = <480>;
-	ingenic,height = <360>;
+	width-mm = <127>;
+	height-mm = <95>;
+
 	ingenic,bus-width = <16>;
 	ingenic,bpp-vram = <32>;
 	ingenic,bpp-panel = <16>;
-	ingenic,reported-fps = <60>;
-	ingenic,bus-max-speed = <20000000>;
-	ingenic,pio-clock = <42857143>;
+	ingenic,bus-clock-frequency = <20000000>;
+	ingenic,pio-clock-frequency = <42857143>;
 	ingenic,pio-rotation = <270>;
 	ingenic,bus-speed-advantage;
 	ingenic,fmt-conv;
 	ingenic,bootloader-init;
 
+	panel-timing {
+		clock-frequency = <10368000>;
+		hactive = <480>;
+		vactive = <360>;
+		hfront-porch = <0>;
+		hback-porch = <0>;
+		hsync-len = <0>;
+		vfront-porch = <0>;
+		vback-porch = <0>;
+		vsync-len = <0>;
+	};
 };
 
 &otg_phy {

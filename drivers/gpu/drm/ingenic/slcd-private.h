@@ -161,8 +161,8 @@ struct ingenic_slcd_display {
 	u8 bpp_panel;
 	u16 reported_fps;
 
-	u32 bus_max_speed;
-	u32 pio_clock;
+	u32 bus_clock_hz;
+	u32 pio_clock_hz;
 
 	bool use_pio;
 	u16 pio_rotation;
@@ -195,6 +195,8 @@ struct ingenic_slcd_fb_map {
 	u64 stamp;
 };
 
+struct dentry;
+
 struct ingenic_slcd_drm {
 	/* Driver internals */
 	struct ingenic_slcd_runtime_data rt_data;
@@ -216,18 +218,10 @@ struct ingenic_slcd_drm {
 	struct ingenic_dma_hwdescs *dma_hwdescs;
 	dma_addr_t dma_hwdescs_phys;
 
-	/*
-	 * Coherent transfer buffer: hostile-cache-free staging for the SLCD
-	 * DMA engine. The GEM framebuffer is copied here on every update.
-	 */
-	void *frame_cpu;
-	dma_addr_t frame_dma;
-	size_t frame_size;
-	unsigned int frame_pitch;
-
-	/* DMA source: same rotated word order that PIO emits. */
+	/* Single native-order source used by both DMA and PIO. */
 	void *dma_src_cpu;
 	dma_addr_t dma_src_dma;
+	size_t frame_size;
 
 	/* Scratch tile for the cache-blocked transpose (kept off the stack). */
 	u32 (*transpose_tile)[INGENIC_SLCD_TRANSPOSE_TILE];
@@ -240,6 +234,7 @@ struct ingenic_slcd_drm {
 	struct mutex fb_cache_lock;
 
 	struct delayed_work hotplug_work;
+	struct dentry *debugfs_dir;
 };
 
 struct ingenic_slcd_drm_bridge {
@@ -280,11 +275,8 @@ static inline dma_addr_t dma_command_addr(const struct ingenic_slcd_drm *priv,
 }
 
 /* Image preparation (slcd-image.c). */
-int ingenic_slcd_copy_framebuffer(struct ingenic_slcd_drm *priv,
-				  struct drm_framebuffer *fb);
 void ingenic_slcd_fb_cache_release(struct ingenic_slcd_drm *priv);
 void ingenic_slcd_release_fb_cache(void *data);
-int ingenic_slcd_prepare_dma_source(struct ingenic_slcd_drm *priv);
 int ingenic_slcd_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 				     struct drm_framebuffer *fb,
 				     const struct drm_rect *rects,
@@ -325,5 +317,9 @@ int ingenic_slcd_sequence_execute(struct ingenic_slcd_drm *priv,
 void ingenic_slcd_reset_panel(struct ingenic_slcd_drm *priv);
 int ingenic_slcd_pio_fill(struct ingenic_slcd_drm *priv, u32 color);
 int ingenic_slcd_pio_frame(struct ingenic_slcd_drm *priv);
+
+/* Debug interface (ingenic-slcd-debug.c). */
+void ingenic_slcd_debugfs_init(struct ingenic_slcd_drm *priv);
+void ingenic_slcd_debugfs_remove(struct ingenic_slcd_drm *priv);
 
 #endif /* DRIVERS_GPU_DRM_INGENIC_SLCD_PRIVATE_H */

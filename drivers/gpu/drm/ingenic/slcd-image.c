@@ -28,40 +28,6 @@
 /* Force an opaque alpha channel in the panel's 32-bit DMA words. */
 #define INGENIC_SLCD_ALPHA_OPAQUE	0xff000000
 
-int ingenic_slcd_copy_framebuffer(struct ingenic_slcd_drm *priv,
-				  struct drm_framebuffer *fb)
-{
-	struct iosys_map src[DRM_FORMAT_MAX_PLANES];
-	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
-	struct iosys_map dst;
-	unsigned int dst_pitch = priv->frame_pitch;
-	struct drm_rect clip;
-	int ret;
-
-	if (!priv->frame_cpu) {
-		return -ENOMEM;
-	}
-	if (fb->width > priv->disp.width ||
-	    fb->height > priv->disp.height) {
-		return -EINVAL;
-	}
-
-	ret = drm_gem_fb_vmap(fb, src, data);
-	if (ret) {
-		return ret;
-	}
-
-	iosys_map_set_vaddr(&dst, priv->frame_cpu);
-	clip = (struct drm_rect) {
-		.x1 = 0, .y1 = 0,
-		.x2 = fb->width, .y2 = fb->height,
-	};
-	drm_fb_memcpy(&dst, &dst_pitch, data, fb, &clip);
-
-	drm_gem_fb_vunmap(fb, src);
-	return 0;
-}
-
 void ingenic_slcd_fb_cache_release(struct ingenic_slcd_drm *priv)
 {
 	int i;
@@ -395,58 +361,6 @@ int ingenic_slcd_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 }
 
 /* One-pass GEM -> native-order opaque DMA source (270-degree mapping). */
-int ingenic_slcd_prepare_dma_source(struct ingenic_slcd_drm *priv)
-{
-	const u32 *src = priv->frame_cpu;
-	u32 *dst = priv->dma_src_cpu;
-	unsigned int W = priv->disp.width;
-	unsigned int H = priv->disp.height;
-	unsigned int rot = priv->disp.pio_rotation % 360;
-	unsigned int ow = (rot == 90 || rot == 270) ? H : W;
-	unsigned int oh = (rot == 90 || rot == 270) ? W : H;
-	unsigned int i;
-
-	if (!dst) {
-		return -ENOMEM;
-	}
-
-	for (i = 0; i < ow * oh; i++) {
-		unsigned int ox = i % ow;
-		unsigned int oy = i / ow;
-		unsigned int sx, sy;
-
-		switch (rot) {
-		case 90: {
-			sx = oy;
-			sy = H - 1 - ox;
-			break;
-		}
-		case 180: {
-			sx = W - 1 - ox;
-			sy = H - 1 - oy;
-			break;
-		}
-		case 270: {
-			sx = W - 1 - oy;
-			sy = ox;
-			break;
-		}
-		default: {
-			sx = ox;
-			sy = oy;
-			break;
-		}
-		}
-		/*
-		 * The LCDC DMA pipeline treats the upper byte as alpha.
-		 * XRGB8888 sources carry 0x00 there, which the panel renders
-		 * as fully transparent. Force opaque alpha.
-		 */
-		dst[i] = src[sy * W + sx] | INGENIC_SLCD_ALPHA_OPAQUE;
-	}
-	dma_wmb();
-	return 0;
-}
 
 void ingenic_slcd_release_dma_src(void *data)
 {
