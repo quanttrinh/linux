@@ -295,4 +295,24 @@ unsigned int ingenic_slcd_collect_damage(struct ingenic_slcd_drm *priv,
 					 struct drm_rect *rects,
 					 bool *no_damage);
 
+/* Hardware transport (ingenic-slcd-hw.c). */
+void ingenic_slcd_quick_enable(struct ingenic_slcd_drm *priv);
+void ingenic_slcd_quick_disable(struct ingenic_slcd_drm *priv);
+int ingenic_slcd_poll_busy_timeout(struct ingenic_slcd_drm *priv);
+int ingenic_slcd_poll_busy(struct ingenic_slcd_drm *priv);
+void ingenic_slcd_pio_write_command(struct ingenic_slcd_drm *priv, u16 cmd);
+void ingenic_slcd_pio_write_data(struct ingenic_slcd_drm *priv, u16 dat);
+int ingenic_slcd_pio_write_data_fast(struct ingenic_slcd_drm *priv, u32 dat);
+void ingenic_slcd_set_clock_rate(struct ingenic_slcd_drm *priv,
+				 unsigned long rate, const char *what);
+void ingenic_slcd_set_pio_mode(struct ingenic_slcd_drm *priv);
+void ingenic_slcd_configure_hwdesc(struct ingenic_slcd_drm *priv);
+void ingenic_slcd_update_hwdesc_fb_phys(struct ingenic_slcd_drm *priv,
+					dma_addr_t fb_phys);
+void ingenic_slcd_dma_pause(struct ingenic_slcd_drm *priv);
+int ingenic_slcd_run_transaction(struct ingenic_slcd_drm *priv);
+void ingenic_slcd_controller_enable(struct ingenic_slcd_drm *priv);
+void ingenic_slcd_controller_disable(struct ingenic_slcd_drm *priv);
+irqreturn_t ingenic_slcd_irq_handler(int irq, void *arg);
+
 #endif /* DRIVERS_GPU_DRM_INGENIC_SLCD_PRIVATE_H */
