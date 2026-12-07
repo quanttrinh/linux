@@ -1,8 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-//
-// KMS driver for SLCD controller of Ingenic X1000 series SoCs - Registers definitions
-//
-// Copyright (C) 2023, Reimu NotMoe <reimu@sudomaker.com>
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * KMS driver for SLCD controller of Ingenic X1000 series SoCs -
+ * register definitions
+ *
+ * Copyright (C) 2023, Reimu NotMoe <reimu@sudomaker.com>
+ */
 
 #ifndef DRIVERS_GPU_DRM_INGENIC_SLCD_REGS_H
 #define DRIVERS_GPU_DRM_INGENIC_SLCD_REGS_H
@@ -81,6 +83,7 @@
 #define JZ_LCD_SIZE01_HEIGHT_LSB			16
 
 #define JZ_LCD_DESSIZE_ALPHA_OFFSET			24
+#define JZ_LCD_DESSIZE_HEIGHT_OFFSET			12
 #define JZ_LCD_DESSIZE_HEIGHT_MASK			GENMASK(23, 12)
 #define JZ_LCD_DESSIZE_WIDTH_MASK			GENMASK(11, 0)
 

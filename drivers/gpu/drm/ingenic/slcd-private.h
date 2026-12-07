@@ -257,7 +257,8 @@ to_ingenic_slcd_bridge(struct drm_encoder *encoder)
 	return container_of(encoder, struct ingenic_slcd_drm_bridge, encoder);
 }
 
-static inline struct ingenic_slcd_drm *drm_device_get_priv(struct drm_device *drm)
+static inline struct ingenic_slcd_drm *
+drm_device_get_priv(struct drm_device *drm)
 {
 	return container_of(drm, struct ingenic_slcd_drm, drm);
 }
