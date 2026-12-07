@@ -42,7 +42,6 @@
 
 // - TE waiting is still activated in PIO mode
 
-
 // Notes:
 
 // 1. On some controllers, changing the rotation (0x36) & window setting
@@ -55,301 +54,21 @@
 // resolution is smaller than 320x200. This is a weird man-made restriction and
 // you need to patch Xorg to remove it.
 
-
 // ChangeLog:
 
 // 2024-01-06: Fix RGB565 byte swap
 // 2024-04-11: Simplify colorspace selection & fix TE PIO bug
 // 2024-09-10: Examined Ingenic's old 3.10 kernel source and confirmed the absence of FG1
 
-
-#include "ingenic-slcd-regs.h"
-
-#include <dt-bindings/display/ingenic-slcd.h>
-
-#include <linux/bitfield.h>
-#include <linux/component.h>
-#include <linux/clk.h>
-#include <linux/dma-mapping.h>
-#include <linux/io.h>
-#include <linux/module.h>
-#include <linux/mutex.h>
-#include <linux/iosys-map.h>
-#include <linux/of_device.h>
-#include <linux/of_reserved_mem.h>
-#include <linux/platform_device.h>
-#include <linux/pm.h>
-#include <linux/regmap.h>
-#include <linux/regulator/consumer.h>
-#include <linux/io.h>
-#include <linux/of_address.h>
-#include <linux/gpio/consumer.h>
-#include <linux/interrupt.h>
-#include <linux/mutex.h>
-#include <linux/timer.h>
-#include <linux/jiffies.h>
-#include <linux/math64.h>
-#include <linux/spinlock.h>
-
-#include <drm/drm_atomic.h>
-#include <drm/drm_atomic_helper.h>
-#include <drm/drm_crtc.h>
-#include <drm/drm_crtc_helper.h>
-#include <drm/drm_damage_helper.h>
-#include <drm/drm_drv.h>
-#include <drm/drm_encoder.h>
-#include <drm/drm_gem_dma_helper.h>
-#include <drm/drm_fb_dma_helper.h>
-#include <drm/drm_fb_helper.h>
-#include <drm/drm_fourcc.h>
-#include <drm/drm_gem_atomic_helper.h>
-#include <drm/drm_gem_framebuffer_helper.h>
-#include <drm/drm_managed.h>
-#include <drm/drm_of.h>
-#include <drm/drm_probe_helper.h>
-#include <drm/drm_vblank.h>
-#include <drm/drm_simple_kms_helper.h>
-#include <drm/drm_gem_shmem_helper.h>
-#include <drm/drm_format_helper.h>
-#include <drm/drm_framebuffer.h>
-
-/*
- * Assume a monitor resolution of 96 dpi to
- * get a somewhat reasonable screen size.
- */
-#define RES_MM(d)	\
-	(((d) * 254ul) / (96ul * 10ul))
-
-#define SIMPLEDRM_MODE(hd, vd)	\
-	DRM_SIMPLE_MODE(hd, vd, RES_MM(hd), RES_MM(vd))
-
-/* Tile edge (in pixels) for the cache-blocked 270-degree transpose. */
-#define INGENIC_SLCD_TRANSPOSE_TILE	16
-
-/* Bounded multi-rect damage processing. */
-#define INGENIC_SLCD_MAX_DAMAGE_RECTS		8
-#define INGENIC_SLCD_DAMAGE_RECT_OVERHEAD_PX	512
-
-/* Number of framebuffer GEM mappings kept alive between commits.  Keeping
- * the shmem vmap resident avoids a vmap/vunmap pair (~2 ms) per frame. */
-#define INGENIC_SLCD_FB_CACHE_MAX	4
-
-struct ingenic_dma_hwdesc {
-	u32 next;
-	u32 addr;
-	u32 id;
-	u32 cmd;
-	u32 offsize;
-	u32 pagewidth;
-	u32 cpos;
-	u32 descsize;
-};
-
-// DMA descriptors allocation:
-// desc[0]: cmd[0]: command[0]<7:0> = 0x2c (memory write)
-// desc[1]: dat[0]: pixel data, updated in display pipe functions
-
-struct ingenic_dma_hwdescs {
-	struct ingenic_dma_hwdesc hwdesc[3];	// size: 0x30
-	uint32_t command[4];			// size: 0x10
-};
-
-struct ingenic_slcd_runtime_data {
-	bool in_dma_mode;
-	bool dma_running;
-	bool tx_owned;
-	u32 dtimes_dma;
-	u32 pitch;
-	struct drm_rect old_rect;
-
-	u64 stat_frames;
-	u64 stat_prepare_us;
-	u64 stat_tx_us;
-	u64 stat_total_us;
-	u32 stat_last_prepare_us;
-	u32 stat_last_tx_us;
-	u32 stat_last_total_us;
-	u32 stat_prep_vmap_us;
-	u32 stat_prep_loop_us;
-	u32 stat_prep_sync_us;
-	bool dma_src_valid;
-	bool panel_sync;
-
-	/* Completion observer: 0 = legacy BUSY/DMASTART, 1 = + new EOF. */
-	int completion_mode;
-	u64 stat_eof_ok;
-	u64 stat_eof_timeouts;
-	u64 stat_eof_early;
-	u32 stat_eof_us;
-	u32 stat_damage_clips;
-	u32 stat_damage_rects;
-	u32 stat_damage_area;
-	u32 stat_damage_mode;
-	u64 stat_noop;
-	u64 stat_cache_hits;
-	u64 stat_cache_misses;
-	u64 stat_cache_evict;
-	spinlock_t stat_lock;
-	bool idle_gate;
-	bool display_asleep;
-};
-
-
-
-enum ingenic_slcd_seq_op {
-	INGENIC_SLCD_STEP_CMD16,
-	INGENIC_SLCD_STEP_DATA16,
-	INGENIC_SLCD_STEP_DELAY_MS,
-};
-
-struct ingenic_slcd_seq_step {
-	enum ingenic_slcd_seq_op op;
-	u32 value;
-};
-
-struct ingenic_slcd_sequence {
-	struct ingenic_slcd_seq_step *steps;
-	unsigned int count;
-};
-
-struct ingenic_slcd_display {
-	u16 width;
-	u16 height;
-	u8 buswidth;
-	u8 bpp_vram;
-	u8 bpp_panel;
-	u16 reported_fps;
-
-	u32 bus_max_speed;
-	u32 pio_clock;
-
-
-	bool use_pio;
-	u16 pio_rotation;
-	bool clkply_active_rising;
-	bool fmt_conv;
-	u8 sequence_format;
-
-	bool use_te;
-	bool bus_speed_advantage;
-	bool bootloader_init;
-	bool cs_active_high;
-	bool wr_active_high;
-	bool dc_command_high;
-
-	struct ingenic_slcd_sequence init_sequence;
-	struct ingenic_slcd_sequence sleep_sequence;
-	struct ingenic_slcd_sequence resume_sequence;
-	struct ingenic_slcd_sequence enable_sequence;
-	struct ingenic_slcd_sequence disable_sequence;
-	struct ingenic_slcd_sequence write_sequence;
-	u16 write_cmd;
-
-
-	struct gpio_desc *gpio_reset, *gpio_rd;
-};
-
-struct ingenic_slcd_fb_map {
-	struct drm_framebuffer *fb;
-	struct iosys_map map[DRM_FORMAT_MAX_PLANES];
-	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
-	u64 stamp;
-};
-
-struct ingenic_slcd_drm {
-	// Driver internals
-	struct ingenic_slcd_runtime_data rt_data;
-	struct ingenic_slcd_display disp;
-
-	// DRM stuff
-	struct drm_device drm;
-	struct drm_display_mode mode[4];
-	const struct drm_format_info *format;
-	struct drm_connector connector;
-	struct drm_simple_display_pipe pipe;
-
-	// Hardware stuff
-	struct device *dev;
-	struct regmap *map;
-	void __iomem *base;
-	struct clk *clk_lcd;
-
-	struct ingenic_dma_hwdescs *dma_hwdescs;
-	dma_addr_t dma_hwdescs_phys;
-
-	/* Coherent transfer buffer: hostile-cache-free staging for the SLCD
-	 * DMA engine. The GEM framebuffer is copied here on every update. */
-	void *frame_cpu;
-	dma_addr_t frame_dma;
-	size_t frame_size;
-	unsigned int frame_pitch;
-
-	/* DMA source: same rotated word order that PIO emits. */
-	void *dma_src_cpu;
-	dma_addr_t dma_src_dma;
-
-	/* Scratch tile for the cache-blocked transpose (kept off the stack). */
-	u32 (*transpose_tile)[INGENIC_SLCD_TRANSPOSE_TILE];
-
-	struct mutex tx_lock;
-
-	/* Persistent GEM mappings, keyed by framebuffer. */
-	struct ingenic_slcd_fb_map fb_cache[INGENIC_SLCD_FB_CACHE_MAX];
-	u64 fb_cache_stamp;
-	struct mutex fb_cache_lock;
-
-	struct delayed_work hotplug_work;
-};
+#include "slcd-private.h"
 
 static void ingenic_slcd_hotplug_work(struct work_struct *work);
-
-struct ingenic_slcd_drm_bridge {
-	struct drm_encoder encoder;
-	struct drm_bridge bridge, *next_bridge;
-
-	struct drm_bus_cfg bus_cfg;
-};
-
-#if 0
-#define x1000_slcdc_debug(dev, str, ...)		dev_info(dev, str, ##__VA_ARGS__)
-#else
-#define x1000_slcdc_debug(dev, str, ...)		if (0) dev_info(dev, str, ##__VA_ARGS__)
-#endif
-
-static inline struct ingenic_slcd_drm_bridge *
-to_ingenic_slcd_bridge(struct drm_encoder *encoder)
-{
-	return container_of(encoder, struct ingenic_slcd_drm_bridge, encoder);
-}
 
 static const struct regmap_config ingenic_slcd_regmap_config = {
 	.reg_bits = 32,
 	.val_bits = 32,
 	.reg_stride = 4,
 };
-
-static inline struct ingenic_slcd_drm *drm_device_get_priv(struct drm_device *drm)
-{
-	return container_of(drm, struct ingenic_slcd_drm, drm);
-}
-
-static inline dma_addr_t dma_hwdesc_addr(const struct ingenic_slcd_drm *priv,
-					 unsigned int idx)
-{
-	u32 offset = offsetof(struct ingenic_dma_hwdescs, hwdesc[idx]);
-
-	return priv->dma_hwdescs_phys + offset;
-}
-
-static inline dma_addr_t dma_command_addr(const struct ingenic_slcd_drm *priv,
-					 unsigned int idx)
-{
-	u32 offset = offsetof(struct ingenic_dma_hwdescs, command[idx]);
-
-	return priv->dma_hwdescs_phys + offset;
-}
-
-
 
 static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
 				       struct ingenic_slcd_sequence *seq);
@@ -617,7 +336,6 @@ static inline void ingenic_slcd_update_hwdesc_fb_phys(struct ingenic_slcd_drm *p
 	priv->dma_hwdescs->hwdesc[1].addr = fb_phys;
 }
 
-
 static inline void ingenic_slcd_dma_cont(struct ingenic_slcd_drm *priv) {
 	u32 mask = JZ_SLCD_MCTRL_DMAMODE|JZ_SLCD_MCTRL_DMATXEN|JZ_SLCD_MCTRL_DMASTART;
 	u32 val = JZ_SLCD_MCTRL_DMATXEN|JZ_SLCD_MCTRL_DMASTART;
@@ -641,7 +359,6 @@ static inline void ingenic_slcd_dma_pause(struct ingenic_slcd_drm *priv) {
 	ingenic_slcd_poll_busy(priv);
 	priv->rt_data.dma_running = false;
 }
-
 
 /*
  * Full-frame transaction modelled on the Rockbox X1000 LCD driver, which is
@@ -679,7 +396,6 @@ static int ingenic_slcd_run_transaction(struct ingenic_slcd_drm *priv)
 	 * automatic idle gate before touching the controller. */
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_GATE_MASK, 0);
-
 
 	/* 1. Freeze the inherited/previous transfer. */
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
@@ -878,7 +594,6 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 
 #define INGENIC_SLCD_U32(field, prop) \
 	disp->field = ingenic_slcd_property_value(dev, prop)
-
 
 	if (!dev_fwnode(dev)) {
 		dev_err(dev, "Missing device tree properties\n");
@@ -1383,50 +1098,6 @@ static int ingenic_slcd_pio_frame(struct ingenic_slcd_drm *priv)
 }
 
 /* Build the exact word stream PIO would emit, for the DMA source. */
-static int ingenic_slcd_prepare_dma_source(struct ingenic_slcd_drm *priv)
-{
-	const u32 *src = priv->frame_cpu;
-	u32 *dst = priv->dma_src_cpu;
-	unsigned W = priv->disp.width;
-	unsigned H = priv->disp.height;
-	unsigned rot = priv->disp.pio_rotation % 360;
-	unsigned ow = (rot == 90 || rot == 270) ? H : W;
-	unsigned oh = (rot == 90 || rot == 270) ? W : H;
-	unsigned i;
-
-	if (!dst)
-		return -ENOMEM;
-
-	for (i = 0; i < ow * oh; i++) {
-		unsigned ox = i % ow, oy = i / ow;
-		unsigned sx, sy;
-
-		switch (rot) {
-		case 90:
-			sx = oy;
-			sy = H - 1 - ox;
-			break;
-		case 180:
-			sx = W - 1 - ox;
-			sy = H - 1 - oy;
-			break;
-		case 270:
-			sx = W - 1 - oy;
-			sy = ox;
-			break;
-		default:
-			sx = ox;
-			sy = oy;
-			break;
-		}
-		/* The LCDC DMA pipeline treats the upper byte as alpha.
-		 * XRGB8888 sources carry 0x00 there, which the panel renders
-		 * as fully transparent. Force opaque alpha. */
-		dst[i] = src[sy * W + sx] | 0xff000000;
-	}
-	dma_wmb();
-	return 0;
-}
 
 static ssize_t ingenic_slcd_sysfs_set_pio_fill(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
@@ -1801,37 +1472,6 @@ ingenic_slcd_process_crtc_vblank_event(struct drm_crtc *crtc) {
 	}
 }
 
-
-static int ingenic_slcd_copy_framebuffer(struct ingenic_slcd_drm *priv,
-				  struct drm_framebuffer *fb)
-{
-	struct iosys_map src[DRM_FORMAT_MAX_PLANES];
-	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
-	struct iosys_map dst;
-	unsigned int dst_pitch = priv->frame_pitch;
-	struct drm_rect clip;
-	int ret;
-
-	if (!priv->frame_cpu)
-		return -ENOMEM;
-	if (fb->width > priv->disp.width || fb->height > priv->disp.height)
-		return -EINVAL;
-
-	ret = drm_gem_fb_vmap(fb, src, data);
-	if (ret)
-		return ret;
-
-	iosys_map_set_vaddr(&dst, priv->frame_cpu);
-	clip = (struct drm_rect) {
-		.x1 = 0, .y1 = 0,
-		.x2 = fb->width, .y2 = fb->height,
-	};
-	drm_fb_memcpy(&dst, &dst_pitch, data, fb, &clip);
-
-	drm_gem_fb_vunmap(fb, src);
-	return 0;
-}
-
 static void
 ingenic_slcd_simple_display_pipe_enable(struct drm_simple_display_pipe *pipe,
 				     struct drm_crtc_state *crtc_state,
@@ -1896,301 +1536,18 @@ ingenic_slcd_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 }
 
 /* One-pass GEM -> native-order opaque DMA source (270-degree mapping). */
-static void ingenic_slcd_fb_cache_release(struct ingenic_slcd_drm *priv)
-{
-	int i;
-
-	for (i = 0; i < INGENIC_SLCD_FB_CACHE_MAX; i++) {
-		struct ingenic_slcd_fb_map *slot = &priv->fb_cache[i];
-
-		if (!slot->fb)
-			continue;
-		drm_gem_fb_vunmap(slot->fb, slot->map);
-		drm_framebuffer_put(slot->fb);
-		memset(slot, 0, sizeof(*slot));
-	}
-}
-
-static void ingenic_slcd_release_fb_cache(void *data)
-{
-	struct ingenic_slcd_drm *priv = data;
-
-	mutex_lock(&priv->fb_cache_lock);
-	ingenic_slcd_fb_cache_release(priv);
-	mutex_unlock(&priv->fb_cache_lock);
-}
 
 /* Return a persistent mapping for @fb, creating or evicting as needed.
  * Caller must hold fb_cache_lock. */
-static int ingenic_slcd_fb_cache_get(struct ingenic_slcd_drm *priv,
-			      struct drm_framebuffer *fb,
-			      struct ingenic_slcd_fb_map **out)
-{
-	struct ingenic_slcd_fb_map *slot = NULL;
-	int i, ret;
-
-	for (i = 0; i < INGENIC_SLCD_FB_CACHE_MAX; i++) {
-		if (priv->fb_cache[i].fb == fb) {
-			priv->fb_cache[i].stamp = ++priv->fb_cache_stamp;
-			spin_lock(&priv->rt_data.stat_lock);
-			priv->rt_data.stat_cache_hits++;
-			spin_unlock(&priv->rt_data.stat_lock);
-			*out = &priv->fb_cache[i];
-			return 0;
-		}
-	}
-	spin_lock(&priv->rt_data.stat_lock);
-	priv->rt_data.stat_cache_misses++;
-	spin_unlock(&priv->rt_data.stat_lock);
-
-	for (i = 0; i < INGENIC_SLCD_FB_CACHE_MAX; i++) {
-		if (!priv->fb_cache[i].fb) {
-			slot = &priv->fb_cache[i];
-			break;
-		}
-		if (!slot || priv->fb_cache[i].stamp < slot->stamp)
-			slot = &priv->fb_cache[i];
-	}
-
-	if (slot->fb) {
-		spin_lock(&priv->rt_data.stat_lock);
-		priv->rt_data.stat_cache_evict++;
-		spin_unlock(&priv->rt_data.stat_lock);
-		drm_gem_fb_vunmap(slot->fb, slot->map);
-		drm_framebuffer_put(slot->fb);
-		memset(slot, 0, sizeof(*slot));
-	}
-
-	drm_framebuffer_get(fb);
-	ret = drm_gem_fb_vmap(fb, slot->map, slot->data);
-	if (ret) {
-		drm_framebuffer_put(fb);
-		memset(slot, 0, sizeof(*slot));
-		return ret;
-	}
-	slot->fb = fb;
-	slot->stamp = ++priv->fb_cache_stamp;
-	*out = slot;
-	return 0;
-}
 
 /* Cache-blocked 270-degree transpose of one framebuffer rectangle. */
-static void ingenic_slcd_transpose_rect(const u32 *src, unsigned pitch_px, u32 *dst,
-				 unsigned W, unsigned H,
-				 unsigned x1, unsigned y1,
-				 unsigned x2, unsigned y2,
-				 u32 (*tile)[INGENIC_SLCD_TRANSPOSE_TILE])
-{
-	unsigned ox0, ox, oy, oy0;
-
-	for (ox0 = x1; ox0 < x2; ox0 += INGENIC_SLCD_TRANSPOSE_TILE) {
-		unsigned ox1 = min(ox0 + INGENIC_SLCD_TRANSPOSE_TILE, x2);
-
-		for (oy0 = y1; oy0 < y2; oy0 += INGENIC_SLCD_TRANSPOSE_TILE) {
-			unsigned oy1 = min(oy0 + INGENIC_SLCD_TRANSPOSE_TILE, y2);
-
-			for (oy = oy0; oy < oy1; oy++) {
-				const u32 *row = src + (size_t)oy * pitch_px + ox0;
-				u32 *t = tile[oy - oy0];
-
-				for (ox = 0; ox < ox1 - ox0; ox++)
-					t[ox] = row[ox] | 0xff000000;
-			}
-
-			for (ox = ox0; ox < ox1; ox++) {
-				unsigned dy = W - 1 - ox;
-				u32 *d = dst + (size_t)dy * H + oy0;
-				unsigned tc = ox - ox0;
-
-				for (oy = 0; oy < oy1 - oy0; oy++)
-					d[oy] = tile[oy][tc];
-			}
-		}
-	}
-}
-
-static unsigned int ingenic_slcd_rect_area(const struct drm_rect *r)
-{
-	return (unsigned int)(r->x2 - r->x1) *
-	       (unsigned int)(r->y2 - r->y1);
-}
 
 /* Merge two rectangles only when the union is not much larger than their
  * combined area, i.e. they overlap or are close enough that merging is free. */
-static void ingenic_slcd_merge_damage(struct drm_rect *rects, unsigned int *count)
-{
-	unsigned int i, j;
-	bool changed = true;
-
-	while (changed && *count > 1) {
-		changed = false;
-		for (i = 0; i < *count && !changed; i++) {
-			for (j = i + 1; j < *count; j++) {
-				struct drm_rect u;
-				u64 merged_area, sum_area;
-
-				u.x1 = min(rects[i].x1, rects[j].x1);
-				u.y1 = min(rects[i].y1, rects[j].y1);
-				u.x2 = max(rects[i].x2, rects[j].x2);
-				u.y2 = max(rects[i].y2, rects[j].y2);
-				merged_area = ingenic_slcd_rect_area(&u);
-				sum_area = (u64)ingenic_slcd_rect_area(&rects[i]) +
-					   ingenic_slcd_rect_area(&rects[j]);
-				if (merged_area * 4 <= sum_area * 5) {
-					rects[i] = u;
-					rects[j] = rects[--(*count)];
-					changed = true;
-					break;
-				}
-			}
-		}
-	}
-}
 
 /* Collect the validated damage clips, merge cheap neighbours, and bound the
  * result.  Returns >0 with @rects filled, or 0 when there is no visible
  * damage (@no_damage set). */
-static unsigned int ingenic_slcd_collect_damage(struct ingenic_slcd_drm *priv,
-					 const struct drm_plane_state *old_state,
-					 struct drm_plane_state *state,
-					 struct drm_rect *rects,
-					 bool *no_damage)
-{
-	struct drm_atomic_helper_damage_iter iter;
-	struct drm_rect clip, all;
-	unsigned int raw = 0, n = 0, i;
-	int W = priv->disp.width, H = priv->disp.height;
-	u64 sum = 0;
-	bool overflow = false;
-
-	*no_damage = false;
-	all.x1 = all.y1 = 0x7fffffff;
-	all.x2 = all.y2 = 0;
-
-	drm_atomic_helper_damage_iter_init(&iter, old_state, state);
-	drm_atomic_for_each_plane_damage(&iter, &clip) {
-		clip.x1 = max(clip.x1, 0);
-		clip.y1 = max(clip.y1, 0);
-		clip.x2 = min(clip.x2, W);
-		clip.y2 = min(clip.y2, H);
-		if (clip.x2 <= clip.x1 || clip.y2 <= clip.y1)
-			continue;
-		raw++;
-		all.x1 = min(all.x1, clip.x1);
-		all.y1 = min(all.y1, clip.y1);
-		all.x2 = max(all.x2, clip.x2);
-		all.y2 = max(all.y2, clip.y2);
-		if (n < INGENIC_SLCD_MAX_DAMAGE_RECTS)
-			rects[n++] = clip;
-		else
-			overflow = true;
-	}
-
-	priv->rt_data.stat_damage_clips = raw;
-	if (!raw) {
-		*no_damage = true;
-		priv->rt_data.stat_damage_rects = 0;
-		priv->rt_data.stat_damage_area = 0;
-		priv->rt_data.stat_damage_mode = 0;
-		return 0;
-	}
-
-	if (overflow) {
-		n = 1;
-		rects[0] = all;
-	} else {
-		ingenic_slcd_merge_damage(rects, &n);
-		for (i = 0; i < n; i++)
-			sum += ingenic_slcd_rect_area(&rects[i]);
-		if (n > 1 &&
-		    sum + (u64)n * INGENIC_SLCD_DAMAGE_RECT_OVERHEAD_PX >=
-		    (u64)ingenic_slcd_rect_area(&all)) {
-			n = 1;
-			rects[0] = all;
-		}
-	}
-
-	sum = 0;
-	for (i = 0; i < n; i++)
-		sum += ingenic_slcd_rect_area(&rects[i]);
-	priv->rt_data.stat_damage_rects = n;
-	priv->rt_data.stat_damage_area = (u32)sum;
-	priv->rt_data.stat_damage_mode = n > 1 ? 2 : 1;
-	return n;
-}
-
-static int ingenic_slcd_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
-				     struct drm_framebuffer *fb,
-				     const struct drm_rect *rects,
-				     unsigned int nrects)
-{
-	struct ingenic_slcd_fb_map *slot;
-	const u32 *src;
-	u32 *dst = priv->dma_src_cpu;
-	unsigned W = priv->disp.width, H = priv->disp.height;
-	unsigned pitch_px, i;
-	u64 t0, t1, t2, t3;
-	int ret;
-
-	if (!dst)
-		return -ENOMEM;
-	if ((priv->disp.pio_rotation % 360) != 270)
-		return -EOPNOTSUPP;
-	if (fb->format->format != DRM_FORMAT_XRGB8888)
-		return -EOPNOTSUPP;
-	if (fb->width != W || fb->height != H)
-		return -EINVAL;
-	if (fb->pitches[0] < W * 4)
-		return -EINVAL;
-
-	t0 = ktime_get_ns();
-	mutex_lock(&priv->fb_cache_lock);
-	ret = ingenic_slcd_fb_cache_get(priv, fb, &slot);
-	if (ret) {
-		mutex_unlock(&priv->fb_cache_lock);
-		return ret;
-	}
-	t1 = ktime_get_ns();
-	if (iosys_map_is_null(&slot->data[0]) || slot->data[0].is_iomem) {
-		mutex_unlock(&priv->fb_cache_lock);
-		return -EOPNOTSUPP;
-	}
-
-	src = slot->data[0].vaddr;
-	pitch_px = fb->pitches[0] / 4;
-	dma_sync_single_for_cpu(priv->dev, priv->dma_src_dma,
-				priv->frame_size, DMA_TO_DEVICE);
-
-	if (!rects || !nrects) {
-		ingenic_slcd_transpose_rect(src, pitch_px, dst, W, H, 0, 0, W, H,
-				     priv->transpose_tile);
-	} else {
-		for (i = 0; i < nrects; i++) {
-			unsigned x1 = clamp_t(unsigned, rects[i].x1, 0, W);
-			unsigned y1 = clamp_t(unsigned, rects[i].y1, 0, H);
-			unsigned x2 = clamp_t(unsigned, rects[i].x2, 0, W);
-			unsigned y2 = clamp_t(unsigned, rects[i].y2, 0, H);
-
-			if (x2 > x1 && y2 > y1)
-				ingenic_slcd_transpose_rect(src, pitch_px, dst, W, H,
-						     x1, y1, x2, y2,
-						     priv->transpose_tile);
-		}
-	}
-
-	t2 = ktime_get_ns();
-	mutex_unlock(&priv->fb_cache_lock);
-
-	dma_sync_single_for_device(priv->dev, priv->dma_src_dma,
-				   priv->frame_size, DMA_TO_DEVICE);
-	t3 = ktime_get_ns();
-	dma_wmb();
-
-	priv->rt_data.stat_prep_vmap_us = (u32)(t1 - t0) / 1000;
-	priv->rt_data.stat_prep_loop_us = (u32)(t2 - t1) / 1000;
-	priv->rt_data.stat_prep_sync_us = (u32)(t3 - t2) / 1000;
-	return 0;
-}
 
 static void
 ingenic_slcd_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -2408,17 +1765,6 @@ static int ingenic_slcd_init_modeset(struct ingenic_slcd_drm *priv)
 	return 0;
 }
 
-static void ingenic_slcd_release_dma_src(void *data)
-{
-	struct ingenic_slcd_drm *priv = data;
-
-	if (priv->dma_src_dma)
-		dma_unmap_single(priv->dev, priv->dma_src_dma,
-				 priv->frame_size, DMA_TO_DEVICE);
-	if (priv->dma_src_cpu)
-		free_pages_exact(priv->dma_src_cpu, priv->frame_size);
-}
-
 static int ingenic_slcd_bind(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
@@ -2476,7 +1822,6 @@ static int ingenic_slcd_bind(struct device *dev)
 		dev_err(dev, "Failed to get lcd clock\n");
 		return PTR_ERR(priv->clk_lcd);
 	}
-
 
 	ret = ingenic_slcd_properties_load_examine(priv);
 	if (ret)
