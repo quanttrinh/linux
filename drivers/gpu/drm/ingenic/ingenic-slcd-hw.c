@@ -4,6 +4,8 @@
  * ownership and completion.
  */
 
+#include <linux/regmap.h>
+
 #include "slcd-private.h"
 
 void ingenic_slcd_quick_enable(struct ingenic_slcd_drm *priv)
@@ -52,6 +54,7 @@ static int ingenic_slcd_wait_start_clear(struct ingenic_slcd_drm *priv)
 static void ingenic_slcd_poll_disable(struct ingenic_slcd_drm *priv)
 {
 	u32 var;
+
 	regmap_read_poll_timeout(priv->map, JZ_REG_LCD_STATE, var,
 				 var & JZ_LCD_STATE_QD, 200, 1 * 1000 * 1000);
 
@@ -209,9 +212,11 @@ void ingenic_slcd_configure_hwdesc(struct ingenic_slcd_drm *priv)
 	} else if (sf == 2) {
 		hd[0].cpos = 2;
 	} else {
-		/* Live stock jzfb chain: command descriptor has cpos/CNUM=1
+		/*
+		 * Live stock jzfb chain: command descriptor has cpos/CNUM=1
 		 * and cmd=0x24000001, so the DMA chain itself emits the
-		 * 0x2C2C2C2C write-memory command before the pixel data. */
+		 * 0x2C2C2C2C write-memory command before the pixel data.
+		 */
 		hd[0].cpos = 1;
 		write_cmd = 0x2c2c2c2c;
 	}
@@ -234,8 +239,10 @@ void ingenic_slcd_configure_hwdesc(struct ingenic_slcd_drm *priv)
 	hd[1].cpos = cpos_dd;
 	hd[1].descsize = descsize_dd;
 
-	/* Stock U-Boot sends the 0x2C command once, then loops
-	 * data -> null -> data -> null. */
+	/*
+	 * Stock U-Boot sends the 0x2C command once, then loops
+	 * data -> null -> data -> null.
+	 */
 	hd[2].next = dma_hwdesc_addr(priv, 1);
 	hd[2].addr = 0;
 	hd[2].id = 0x00da0da1;
@@ -247,17 +254,23 @@ void ingenic_slcd_configure_hwdesc(struct ingenic_slcd_drm *priv)
 }
 
 
-void ingenic_slcd_update_hwdesc_fb_phys(struct ingenic_slcd_drm *priv, dma_addr_t fb_phys) {
+void ingenic_slcd_update_hwdesc_fb_phys(struct ingenic_slcd_drm *priv,
+					dma_addr_t fb_phys)
+{
 	priv->dma_hwdescs->hwdesc[1].addr = fb_phys;
 }
 
 
-void ingenic_slcd_dma_pause(struct ingenic_slcd_drm *priv) {
-	// Set DMAMODE to 1 (stop when one descriptor finished)
-	// Set DMASTART to 0
-	// Set DMATXEN to 0
-	u32 mask = JZ_SLCD_MCTRL_DMAMODE|JZ_SLCD_MCTRL_DMASTART|JZ_SLCD_MCTRL_DMATXEN;
+void ingenic_slcd_dma_pause(struct ingenic_slcd_drm *priv)
+{
+	/*
+	 * Set DMAMODE to 1 (stop when one descriptor finished), then clear
+	 * DMASTART and DMATXEN.
+	 */
+	u32 mask = JZ_SLCD_MCTRL_DMAMODE | JZ_SLCD_MCTRL_DMASTART |
+		   JZ_SLCD_MCTRL_DMATXEN;
 	u32 val = JZ_SLCD_MCTRL_DMAMODE;
+
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL, mask, val);
 	ingenic_slcd_poll_busy(priv);
 	priv->rt_data.dma_running = false;
@@ -284,8 +297,10 @@ int ingenic_slcd_run_transaction(struct ingenic_slcd_drm *priv)
 
 	mutex_lock(&priv->tx_lock);
 
-	/* Any register access requires the SLCD clock; clear a previous
-	 * automatic idle gate before touching the controller. */
+	/*
+	 * Any register access requires the SLCD clock; clear a previous
+	 * automatic idle gate before touching the controller.
+	 */
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
 			   JZ_SLCD_MCTRL_GATE_MASK, 0);
 
@@ -304,7 +319,8 @@ int ingenic_slcd_run_transaction(struct ingenic_slcd_drm *priv)
 	/* 2/3. Stock model: do not replay the PIO window/0x2C preparation
 	 * here. The stock jzfb_pan_display only does MCTRL |= 6 on the
 	 * existing chain; the bridge state comes from the U-Boot init.
-	 * Enter DMA mode and load our descriptors once. */
+	 * Enter DMA mode and load our descriptors once.
+	 */
 	rt->in_dma_mode = false;
 	ingenic_slcd_set_dma_mode(priv);
 	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
@@ -335,8 +351,10 @@ int ingenic_slcd_run_transaction(struct ingenic_slcd_drm *priv)
 	ingenic_slcd_quick_enable(priv);
 	t_start = ktime_get_ns();
 
-	/* A stale EOF means the pre-start clear did not latch; the poll
-	 * below would then return immediately and prove nothing. */
+	/*
+	 * A stale EOF means the pre-start clear did not latch; the poll
+	 * below would then return immediately and prove nothing.
+	 */
 	regmap_read(priv->map, JZ_REG_LCD_STATE, &state);
 	if (state & JZ_LCD_STATE_EOF_IRQ) {
 		spin_lock_irqsave(&rt->stat_lock, stat_flags);
@@ -351,8 +369,10 @@ int ingenic_slcd_run_transaction(struct ingenic_slcd_drm *priv)
 		goto out_stop;
 	}
 
-	/* DMASTART is a single-mode restart control, not a frame fence.
-	 * When enabled, also require a freshly latched pixel-frame EOF. */
+	/*
+	 * DMASTART is a single-mode restart control, not a frame fence.
+	 * When enabled, also require a freshly latched pixel-frame EOF.
+	 */
 	if (rt->completion_mode) {
 		ret = ingenic_slcd_wait_eof(priv);
 		if (ret) {
@@ -398,18 +418,22 @@ out_stop:
 }
 
 
-void ingenic_slcd_controller_enable(struct ingenic_slcd_drm *priv) {
+void ingenic_slcd_controller_enable(struct ingenic_slcd_drm *priv)
+{
 	u32 da0 = priv->dma_hwdescs_phys;
 
 	ingenic_slcd_poll_busy(priv);
-	/* Always start with the command descriptor: the X1000 DMA engine
-	 * requires the chain's first descriptor to be a command. */
+	/*
+	 * Always start with the command descriptor: the X1000 DMA engine
+	 * requires the chain's first descriptor to be a command.
+	 */
 	regmap_write(priv->map, JZ_REG_LCD_DA0, da0);
 	ingenic_slcd_quick_enable(priv);
 }
 
 
-void ingenic_slcd_controller_disable(struct ingenic_slcd_drm *priv) {
+void ingenic_slcd_controller_disable(struct ingenic_slcd_drm *priv)
+{
 	ingenic_slcd_dma_pause(priv);
 	ingenic_slcd_quick_disable(priv);
 	ingenic_slcd_poll_disable(priv);

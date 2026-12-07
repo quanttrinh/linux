@@ -70,8 +70,10 @@
 #define INGENIC_SLCD_MAX_DAMAGE_RECTS		8
 #define INGENIC_SLCD_DAMAGE_RECT_OVERHEAD_PX	512
 
-/* Number of framebuffer GEM mappings kept alive between commits.  Keeping
- * the shmem vmap resident avoids a vmap/vunmap pair (~2 ms) per frame. */
+/*
+ * Number of framebuffer GEM mappings kept alive between commits.  Keeping
+ * the shmem vmap resident avoids a vmap/vunmap pair (~2 ms) per frame.
+ */
 #define INGENIC_SLCD_FB_CACHE_MAX	4
 
 struct ingenic_dma_hwdesc {
@@ -214,8 +216,10 @@ struct ingenic_slcd_drm {
 	struct ingenic_dma_hwdescs *dma_hwdescs;
 	dma_addr_t dma_hwdescs_phys;
 
-	/* Coherent transfer buffer: hostile-cache-free staging for the SLCD
-	 * DMA engine. The GEM framebuffer is copied here on every update. */
+	/*
+	 * Coherent transfer buffer: hostile-cache-free staging for the SLCD
+	 * DMA engine. The GEM framebuffer is copied here on every update.
+	 */
 	void *frame_cpu;
 	dma_addr_t frame_dma;
 	size_t frame_size;
@@ -245,11 +249,7 @@ struct ingenic_slcd_drm_bridge {
 	struct drm_bus_cfg bus_cfg;
 };
 
-#if 0
-#define x1000_slcdc_debug(dev, str, ...)		dev_info(dev, str, ##__VA_ARGS__)
-#else
-#define x1000_slcdc_debug(dev, str, ...)		if (0) dev_info(dev, str, ##__VA_ARGS__)
-#endif
+#define x1000_slcdc_debug(dev, fmt, ...)	no_printk(fmt, ##__VA_ARGS__)
 
 static inline struct ingenic_slcd_drm_bridge *
 to_ingenic_slcd_bridge(struct drm_encoder *encoder)
@@ -314,5 +314,15 @@ int ingenic_slcd_run_transaction(struct ingenic_slcd_drm *priv);
 void ingenic_slcd_controller_enable(struct ingenic_slcd_drm *priv);
 void ingenic_slcd_controller_disable(struct ingenic_slcd_drm *priv);
 irqreturn_t ingenic_slcd_irq_handler(int irq, void *arg);
+
+/* Display protocol (slcd-display.c). */
+void ingenic_slcd_sequence_free(struct ingenic_slcd_sequence *seq);
+int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
+				struct ingenic_slcd_sequence *seq);
+int ingenic_slcd_sequence_execute(struct ingenic_slcd_drm *priv,
+				  const struct ingenic_slcd_sequence *seq);
+void ingenic_slcd_reset_panel(struct ingenic_slcd_drm *priv);
+int ingenic_slcd_pio_fill(struct ingenic_slcd_drm *priv, u32 color);
+int ingenic_slcd_pio_frame(struct ingenic_slcd_drm *priv);
 
 #endif /* DRIVERS_GPU_DRM_INGENIC_SLCD_PRIVATE_H */

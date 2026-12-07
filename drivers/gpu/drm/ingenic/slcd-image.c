@@ -63,6 +63,10 @@ void ingenic_slcd_release_fb_cache(void *data)
 }
 
 
+/*
+ * Return a persistent mapping for @fb, creating or evicting as needed.
+ * Caller must hold fb_cache_lock.
+ */
 static int ingenic_slcd_fb_cache_get(struct ingenic_slcd_drm *priv,
 			      struct drm_framebuffer *fb,
 			      struct ingenic_slcd_fb_map **out)
@@ -116,19 +120,20 @@ static int ingenic_slcd_fb_cache_get(struct ingenic_slcd_drm *priv,
 }
 
 
-static void ingenic_slcd_transpose_rect(const u32 *src, unsigned pitch_px, u32 *dst,
-				 unsigned W, unsigned H,
-				 unsigned x1, unsigned y1,
-				 unsigned x2, unsigned y2,
+/* Cache-blocked 270-degree transpose of one framebuffer rectangle. */
+static void ingenic_slcd_transpose_rect(const u32 *src, unsigned int pitch_px, u32 *dst,
+				 unsigned int W, unsigned int H,
+				 unsigned int x1, unsigned int y1,
+				 unsigned int x2, unsigned int y2,
 				 u32 (*tile)[INGENIC_SLCD_TRANSPOSE_TILE])
 {
-	unsigned ox0, ox, oy, oy0;
+	unsigned int ox0, ox, oy, oy0;
 
 	for (ox0 = x1; ox0 < x2; ox0 += INGENIC_SLCD_TRANSPOSE_TILE) {
-		unsigned ox1 = min(ox0 + INGENIC_SLCD_TRANSPOSE_TILE, x2);
+		unsigned int ox1 = min(ox0 + INGENIC_SLCD_TRANSPOSE_TILE, x2);
 
 		for (oy0 = y1; oy0 < y2; oy0 += INGENIC_SLCD_TRANSPOSE_TILE) {
-			unsigned oy1 = min(oy0 + INGENIC_SLCD_TRANSPOSE_TILE, y2);
+			unsigned int oy1 = min(oy0 + INGENIC_SLCD_TRANSPOSE_TILE, y2);
 
 			for (oy = oy0; oy < oy1; oy++) {
 				const u32 *row = src + (size_t)oy * pitch_px + ox0;
@@ -139,9 +144,9 @@ static void ingenic_slcd_transpose_rect(const u32 *src, unsigned pitch_px, u32 *
 			}
 
 			for (ox = ox0; ox < ox1; ox++) {
-				unsigned dy = W - 1 - ox;
+				unsigned int dy = W - 1 - ox;
 				u32 *d = dst + (size_t)dy * H + oy0;
-				unsigned tc = ox - ox0;
+				unsigned int tc = ox - ox0;
 
 				for (oy = 0; oy < oy1 - oy0; oy++)
 					d[oy] = tile[oy][tc];
@@ -158,6 +163,10 @@ static unsigned int ingenic_slcd_rect_area(const struct drm_rect *r)
 }
 
 
+/*
+ * Merge two rectangles only when the union is not much larger than their
+ * combined area, i.e. they overlap or are close enough that merging is free.
+ */
 static void ingenic_slcd_merge_damage(struct drm_rect *rects, unsigned int *count)
 {
 	unsigned int i, j;
@@ -189,6 +198,11 @@ static void ingenic_slcd_merge_damage(struct drm_rect *rects, unsigned int *coun
 }
 
 
+/*
+ * Collect the validated damage clips, merge cheap neighbours, and bound the
+ * result.  Returns >0 with @rects filled, or 0 when there is no visible
+ * damage (@no_damage set).
+ */
 unsigned int ingenic_slcd_collect_damage(struct ingenic_slcd_drm *priv,
 					 const struct drm_plane_state *old_state,
 					 struct drm_plane_state *state,
@@ -267,8 +281,8 @@ int ingenic_slcd_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 	struct ingenic_slcd_fb_map *slot;
 	const u32 *src;
 	u32 *dst = priv->dma_src_cpu;
-	unsigned W = priv->disp.width, H = priv->disp.height;
-	unsigned pitch_px, i;
+	unsigned int W = priv->disp.width, H = priv->disp.height;
+	unsigned int pitch_px, i;
 	u64 t0, t1, t2, t3;
 	int ret;
 
@@ -306,10 +320,10 @@ int ingenic_slcd_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 				     priv->transpose_tile);
 	} else {
 		for (i = 0; i < nrects; i++) {
-			unsigned x1 = clamp_t(unsigned, rects[i].x1, 0, W);
-			unsigned y1 = clamp_t(unsigned, rects[i].y1, 0, H);
-			unsigned x2 = clamp_t(unsigned, rects[i].x2, 0, W);
-			unsigned y2 = clamp_t(unsigned, rects[i].y2, 0, H);
+			unsigned int x1 = clamp_t(unsigned int, rects[i].x1, 0, W);
+			unsigned int y1 = clamp_t(unsigned int, rects[i].y1, 0, H);
+			unsigned int x2 = clamp_t(unsigned int, rects[i].x2, 0, W);
+			unsigned int y2 = clamp_t(unsigned int, rects[i].y2, 0, H);
 
 			if (x2 > x1 && y2 > y1)
 				ingenic_slcd_transpose_rect(src, pitch_px, dst, W, H,
@@ -333,23 +347,24 @@ int ingenic_slcd_prepare_dma_from_fb(struct ingenic_slcd_drm *priv,
 }
 
 
+/* One-pass GEM -> native-order opaque DMA source (270-degree mapping). */
 int ingenic_slcd_prepare_dma_source(struct ingenic_slcd_drm *priv)
 {
 	const u32 *src = priv->frame_cpu;
 	u32 *dst = priv->dma_src_cpu;
-	unsigned W = priv->disp.width;
-	unsigned H = priv->disp.height;
-	unsigned rot = priv->disp.pio_rotation % 360;
-	unsigned ow = (rot == 90 || rot == 270) ? H : W;
-	unsigned oh = (rot == 90 || rot == 270) ? W : H;
-	unsigned i;
+	unsigned int W = priv->disp.width;
+	unsigned int H = priv->disp.height;
+	unsigned int rot = priv->disp.pio_rotation % 360;
+	unsigned int ow = (rot == 90 || rot == 270) ? H : W;
+	unsigned int oh = (rot == 90 || rot == 270) ? W : H;
+	unsigned int i;
 
 	if (!dst)
 		return -ENOMEM;
 
 	for (i = 0; i < ow * oh; i++) {
-		unsigned ox = i % ow, oy = i / ow;
-		unsigned sx, sy;
+		unsigned int ox = i % ow, oy = i / ow;
+		unsigned int sx, sy;
 
 		switch (rot) {
 		case 90:
@@ -369,9 +384,11 @@ int ingenic_slcd_prepare_dma_source(struct ingenic_slcd_drm *priv)
 			sy = oy;
 			break;
 		}
-		/* The LCDC DMA pipeline treats the upper byte as alpha.
+		/*
+		 * The LCDC DMA pipeline treats the upper byte as alpha.
 		 * XRGB8888 sources carry 0x00 there, which the panel renders
-		 * as fully transparent. Force opaque alpha. */
+		 * as fully transparent. Force opaque alpha.
+		 */
 		dst[i] = src[sy * W + sx] | 0xff000000;
 	}
 	dma_wmb();

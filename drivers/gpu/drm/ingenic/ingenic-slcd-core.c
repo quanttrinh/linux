@@ -60,6 +60,8 @@
 // 2024-04-11: Simplify colorspace selection & fix TE PIO bug
 // 2024-09-10: Examined Ingenic's old 3.10 kernel source and confirmed the absence of FG1
 
+#include <linux/regmap.h>
+
 #include "slcd-private.h"
 
 static void ingenic_slcd_hotplug_work(struct work_struct *work);
@@ -69,14 +71,6 @@ static const struct regmap_config ingenic_slcd_regmap_config = {
 	.val_bits = 32,
 	.reg_stride = 4,
 };
-
-static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
-				       struct ingenic_slcd_sequence *seq);
-static int ingenic_slcd_sequence_execute(struct ingenic_slcd_drm *priv,
-					 const struct ingenic_slcd_sequence *seq);
-
-/* Hot path: direct MMIO with a tight FIFO-busy check. regmap plus the
- * poll helper's sleep dominated the per-pixel cost. */
 
 static u32 ingenic_slcd_property_value(struct device *dev, const char *propname);
 
@@ -139,12 +133,15 @@ static struct drm_display_mode ingenic_slcd_display_mode(u16 width,
 	return mode;
 }
 
-static struct gpio_desc *ingenic_slcd_request_gpio(struct ingenic_slcd_drm *priv, const char *id) {
+static struct gpio_desc *
+ingenic_slcd_request_gpio(struct ingenic_slcd_drm *priv, const char *id)
+{
 	struct gpio_desc *ret;
 
 	ret = devm_gpiod_get_optional(priv->dev, id, GPIOD_OUT_HIGH);
 	if (IS_ERR(ret)) {
-		dev_err_probe(priv->dev, PTR_ERR(ret), "Failed to get GPIO '%s'\n", id);
+		dev_err_probe(priv->dev, PTR_ERR(ret),
+			      "Failed to get GPIO '%s'\n", id);
 		return NULL;
 	}
 	if (!ret)
@@ -161,22 +158,20 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 
 	unsigned int vals[2];
 	int ret;
-
-#define INGENIC_SLCD_U32(field, prop) \
-	disp->field = ingenic_slcd_property_value(dev, prop)
+	int i;
 
 	if (!dev_fwnode(dev)) {
 		dev_err(dev, "Missing device tree properties\n");
 		return -EINVAL;
 	}
 
-	INGENIC_SLCD_U32(width, "ingenic,width");
-	INGENIC_SLCD_U32(height, "ingenic,height");
+	disp->width = ingenic_slcd_property_value(dev, "ingenic,width");
+	disp->height = ingenic_slcd_property_value(dev, "ingenic,height");
 
 	vals[0] = disp->width;
 	vals[1] = disp->height;
 
-	for (int i=0; i<(sizeof(vals)/sizeof(unsigned int)); i++) {
+	for (i = 0; i < ARRAY_SIZE(vals); i++) {
 		unsigned int val = vals[i];
 
 		if (val < 32 || val > 1024 || val % 4) {
@@ -185,7 +180,7 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 		}
 	}
 
-	INGENIC_SLCD_U32(buswidth, "ingenic,bus-width");
+	disp->buswidth = ingenic_slcd_property_value(dev, "ingenic,bus-width");
 
 	switch (disp->buswidth) {
 	case 8:
@@ -196,7 +191,7 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	INGENIC_SLCD_U32(bpp_vram, "ingenic,bpp-vram");
+	disp->bpp_vram = ingenic_slcd_property_value(dev, "ingenic,bpp-vram");
 
 	switch (disp->bpp_vram) {
 	case 16:
@@ -212,7 +207,7 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	INGENIC_SLCD_U32(bpp_panel, "ingenic,bpp-panel");
+	disp->bpp_panel = ingenic_slcd_property_value(dev, "ingenic,bpp-panel");
 
 	switch (disp->bpp_panel) {
 	case 8:
@@ -235,7 +230,7 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 		return -EINVAL;
 	}
 
-	INGENIC_SLCD_U32(reported_fps, "ingenic,reported-fps");
+	disp->reported_fps = ingenic_slcd_property_value(dev, "ingenic,reported-fps");
 
 	if (!disp->reported_fps)
 		disp->reported_fps = 60;
@@ -250,17 +245,16 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	disp->wr_active_high = device_property_read_bool(dev, "ingenic,wr-active-high");
 	disp->dc_command_high = device_property_read_bool(dev, "ingenic,dc-command-high");
 
-	INGENIC_SLCD_U32(bus_max_speed, "ingenic,bus-max-speed");
-	INGENIC_SLCD_U32(pio_clock, "ingenic,pio-clock");
-	INGENIC_SLCD_U32(pio_rotation, "ingenic,pio-rotation");
+	disp->bus_max_speed = ingenic_slcd_property_value(dev, "ingenic,bus-max-speed");
+	disp->pio_clock = ingenic_slcd_property_value(dev, "ingenic,pio-clock");
+	disp->pio_rotation = ingenic_slcd_property_value(dev, "ingenic,pio-rotation");
 
 	/* Sequence format:
 	 * 0 - (default) no conversion, clipped to bus width;
 	 * 1 - 16-bit to 2x8-bit, big endian;
 	 * 2 - 16-bit to 2x8-bit, little endian.
 	 */
-	INGENIC_SLCD_U32(sequence_format, "ingenic,sequence-format");
-#undef INGENIC_SLCD_U32
+	disp->sequence_format = ingenic_slcd_property_value(dev, "ingenic,sequence-format");
 
 	ret = ingenic_slcd_sequence_parse(dev, "hiby,init-sequence", &disp->init_sequence);
 	if (ret)
@@ -298,166 +292,6 @@ static int ingenic_slcd_properties_load_examine(struct ingenic_slcd_drm *priv)
 	return 0;
 }
 
-#define INGENIC_SLCD_SEQ_MAX_STEPS		4096
-#define INGENIC_SLCD_SEQ_MAX_DELAY_MS		1000
-#define INGENIC_SLCD_SEQ_MAX_TOTAL_DELAY_MS	5000
-
-static void ingenic_slcd_sequence_free(struct ingenic_slcd_sequence *seq)
-{
-	kfree(seq->steps);
-	seq->steps = NULL;
-	seq->count = 0;
-}
-
-static int ingenic_slcd_sequence_parse(struct device *dev, const char *prop,
-				       struct ingenic_slcd_sequence *seq)
-{
-	struct ingenic_slcd_seq_step *steps;
-	unsigned int total_delay = 0;
-	unsigned int i;
-	u32 *values;
-	int count;
-	int ret;
-
-	memset(seq, 0, sizeof(*seq));
-
-	if (!device_property_present(dev, prop))
-		return 0;
-
-	count = device_property_count_u32(dev, prop);
-	if (count < 0)
-		return dev_err_probe(dev, count, "%s: invalid cell count\n", prop);
-	if (!count)
-		return 0;
-	if (count % 2)
-		return dev_err_probe(dev, -EINVAL,
-				     "%s: odd cell count %d\n", prop, count);
-	if (count / 2 > INGENIC_SLCD_SEQ_MAX_STEPS)
-		return dev_err_probe(dev, -E2BIG,
-				     "%s: too many records\n", prop);
-
-	values = kmalloc_array(count, sizeof(*values), GFP_KERNEL);
-	if (!values)
-		return -ENOMEM;
-
-	ret = device_property_read_u32_array(dev, prop, values, count);
-	if (ret) {
-		dev_err(dev, "%s: cannot read sequence\n", prop);
-		goto out_free_values;
-	}
-
-	steps = kmalloc_array(count / 2, sizeof(*steps), GFP_KERNEL);
-	if (!steps) {
-		ret = -ENOMEM;
-		goto out_free_values;
-	}
-
-	for (i = 0; i < count; i += 2) {
-		struct ingenic_slcd_seq_step *step = &steps[i / 2];
-		u32 type = values[i];
-		u32 value = values[i + 1];
-
-		switch (type) {
-		case INGENIC_SLCD_SEQ_COMMAND16:
-		case INGENIC_SLCD_SEQ_DATA16:
-			if (value > 0xffff) {
-				dev_err(dev, "%s: record %u: 16-bit value 0x%x is too large\n",
-					prop, i / 2, value);
-				ret = -EINVAL;
-				goto out_free_steps;
-			}
-			step->op = type == INGENIC_SLCD_SEQ_COMMAND16 ?
-				INGENIC_SLCD_STEP_CMD16 : INGENIC_SLCD_STEP_DATA16;
-			break;
-		case INGENIC_SLCD_SEQ_DELAY_MS:
-			step->op = INGENIC_SLCD_STEP_DELAY_MS;
-			if (value > INGENIC_SLCD_SEQ_MAX_DELAY_MS) {
-				dev_err(dev, "%s: record %u: delay %u exceeds %u ms\n",
-					prop, i / 2, value, INGENIC_SLCD_SEQ_MAX_DELAY_MS);
-				ret = -EINVAL;
-				goto out_free_steps;
-			}
-			total_delay += value;
-			if (total_delay > INGENIC_SLCD_SEQ_MAX_TOTAL_DELAY_MS) {
-				dev_err(dev, "%s: total delay exceeds %u ms\n",
-					prop, INGENIC_SLCD_SEQ_MAX_TOTAL_DELAY_MS);
-				ret = -EINVAL;
-				goto out_free_steps;
-			}
-			break;
-		default:
-			dev_err(dev, "%s: record %u: invalid opcode %u\n",
-				prop, i / 2, type);
-			ret = -EINVAL;
-			goto out_free_steps;
-		}
-
-		step->value = value;
-	}
-
-	seq->steps = steps;
-	seq->count = count / 2;
-	kfree(values);
-	return 0;
-
-out_free_steps:
-	kfree(steps);
-out_free_values:
-	kfree(values);
-	return ret;
-}
-
-static int ingenic_slcd_sequence_execute(struct ingenic_slcd_drm *priv,
-					 const struct ingenic_slcd_sequence *seq)
-{
-	unsigned int i;
-
-	if (!seq->count)
-		return 0;
-
-	ingenic_slcd_set_pio_mode(priv);
-
-	for (i = 0; i < seq->count; i++) {
-		const struct ingenic_slcd_seq_step *step = &seq->steps[i];
-
-		switch (step->op) {
-		case INGENIC_SLCD_STEP_CMD16:
-			ingenic_slcd_pio_write_command(priv, (u16)step->value);
-			x1000_slcdc_debug(priv->dev, "command: %x\n", step->value);
-			break;
-		case INGENIC_SLCD_STEP_DATA16:
-			ingenic_slcd_pio_write_data(priv, (u16)step->value);
-			x1000_slcdc_debug(priv->dev, "data: %x\n", step->value);
-			break;
-		case INGENIC_SLCD_STEP_DELAY_MS:
-			x1000_slcdc_debug(priv->dev, "sleep: %x\n", step->value);
-			msleep(step->value);
-			break;
-		default:
-			return -EINVAL;
-		}
-	}
-
-	return 0;
-}
-
-static void ingenic_slcd_reset_panel(struct ingenic_slcd_drm *priv)
-{
-	struct ingenic_slcd_display *disp = &priv->disp;
-
-	if (disp->gpio_rd)
-		gpiod_set_value_cansleep(disp->gpio_rd, 1);
-
-	if (!disp->gpio_reset)
-		return;
-
-	x1000_slcdc_debug(priv->dev, "resetting panel...\n");
-
-	gpiod_set_value_cansleep(disp->gpio_reset, 1);
-	msleep(50);
-	gpiod_set_value_cansleep(disp->gpio_reset, 0);
-	msleep(120);
-}
 
 static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 {
@@ -466,8 +300,10 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	u32 mcfg, mctrl, mcfg_new, cfg, vat;
 	int ret;
 
-	/* The driver owns one reference to the LCD clock for the lifetime of
-	 * the device.  This balances unbind/suspend/resume. */
+	/*
+	 * The driver owns one reference to the LCD clock for the lifetime of
+	 * the device.  This balances unbind/suspend/resume.
+	 */
 	ret = clk_prepare_enable(priv->clk_lcd);
 	if (ret) {
 		dev_err(priv->dev, "Unable to start SLCDC clock\n");
@@ -505,21 +341,39 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	regmap_write(priv->map, JZ_REG_LCD_VSYNC, 0);
 
 	switch (disp->buswidth) {
-	case 8:  mcfg = JZ_SLCD_MCFG_CWIDTH_8; break;
-	default: mcfg = JZ_SLCD_MCFG_CWIDTH_16_9; break;
+	case 8:
+		mcfg = JZ_SLCD_MCFG_CWIDTH_8;
+		break;
+	default:
+		mcfg = JZ_SLCD_MCFG_CWIDTH_16_9;
+		break;
 	}
-	if (disp->cs_active_high) mcfg |= BIT(16);
-	if (disp->dc_command_high) mcfg |= BIT(17);
-	if (disp->clkply_active_rising) mcfg |= BIT(15);
+
+	if (disp->cs_active_high)
+		mcfg |= BIT(16);
+	if (disp->dc_command_high)
+		mcfg |= BIT(17);
+	if (disp->clkply_active_rising)
+		mcfg |= BIT(15);
+
 	switch (disp->buswidth) {
-	case 8:  mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_8; break;
-	default: mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_16; break;
+	case 8:
+		mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_8;
+		break;
+	default:
+		mcfg_new = JZ_SLCD_MCFGNEW_DWIDTH_16;
+		break;
 	}
+
 	mcfg_new |= rt_data->dtimes_dma;
-	if (disp->cs_active_high) mcfg_new |= JZ_SLCD_MCFGNEW_CSPOL;
-	if (disp->wr_active_high) mcfg_new |= JZ_SLCD_MCFGNEW_6800_MD;
-	if (disp->dc_command_high) mcfg_new |= JZ_SLCD_MCFGNEW_RSPOL;
-	if (disp->fmt_conv) mcfg_new |= JZ_SLCD_MCFGNEW_FMT_CONV;
+	if (disp->cs_active_high)
+		mcfg_new |= JZ_SLCD_MCFGNEW_CSPOL;
+	if (disp->wr_active_high)
+		mcfg_new |= JZ_SLCD_MCFGNEW_6800_MD;
+	if (disp->dc_command_high)
+		mcfg_new |= JZ_SLCD_MCFGNEW_RSPOL;
+	if (disp->fmt_conv)
+		mcfg_new |= JZ_SLCD_MCFGNEW_FMT_CONV;
 	mctrl = JZ_SLCD_MCTRL_NOT_USE_TE | JZ_SLCD_MCTRL_NEW_MODE;
 	if (disp->bus_speed_advantage)
 		mctrl |= JZ_SLCD_MCTRL_FAST_MODE;
@@ -539,8 +393,10 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 
 	regmap_update_bits(priv->map, JZ_REG_LCD_CTRL, JZ_LCD_CTRL_BURST_MASK,
 			   JZ_LCD_CTRL_BURST_64);
-	/* The controller may start from the chain as soon as it is enabled;
-	 * point the data descriptor at a valid, zeroed buffer. */
+	/*
+	 * The controller may start from the chain as soon as it is enabled;
+	 * point the data descriptor at a valid, zeroed buffer.
+	 */
 	ingenic_slcd_update_hwdesc_fb_phys(priv, priv->dma_src_dma);
 	ingenic_slcd_controller_enable(priv);
 	dev_info(priv->dev,
@@ -549,123 +405,7 @@ static int ingenic_slcd_configure_hardware(struct ingenic_slcd_drm *priv)
 	return 0;
 }
 
-static void ingenic_slcd_pio_set_window(struct ingenic_slcd_drm *priv)
-{
-	u16 x2 = priv->disp.width - 1;
-	u16 y2 = priv->disp.height - 1;
-
-	ingenic_slcd_pio_write_command(priv, 0xbc00);
-	ingenic_slcd_pio_write_data(priv, 0x0400);
-	ingenic_slcd_pio_write_command(priv, 0xbd00);
-	ingenic_slcd_pio_write_data(priv, 0x0000);
-	ingenic_slcd_pio_write_command(priv, 0x2a00);
-	ingenic_slcd_pio_write_data(priv, 0x0000);
-	ingenic_slcd_pio_write_data(priv, x2);
-
-	ingenic_slcd_pio_write_command(priv, 0xbc00);
-	ingenic_slcd_pio_write_data(priv, 0x0400);
-	ingenic_slcd_pio_write_command(priv, 0xbd00);
-	ingenic_slcd_pio_write_data(priv, 0x0000);
-	ingenic_slcd_pio_write_command(priv, 0x2b00);
-	ingenic_slcd_pio_write_data(priv, 0x0000);
-	ingenic_slcd_pio_write_data(priv, y2);
-}
-
-static int ingenic_slcd_pio_fill(struct ingenic_slcd_drm *priv, u32 color)
-{
-	struct ingenic_slcd_runtime_data *rt = &priv->rt_data;
-	unsigned i;
-	int ret = 0;
-
-	mutex_lock(&priv->tx_lock);
-
-	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
-			   JZ_SLCD_MCTRL_DMASTART | JZ_SLCD_MCTRL_DMATXEN, 0);
-	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
-			   JZ_SLCD_MCTRL_DMAMODE, JZ_SLCD_MCTRL_DMAMODE);
-	ingenic_slcd_poll_busy_timeout(priv);
-
-	rt->in_dma_mode = false;
-	ingenic_slcd_set_pio_mode(priv);
-	ingenic_slcd_pio_set_window(priv);
-	ingenic_slcd_pio_write_command(priv, 0x2c2c);
-	for (i = 0; i < (unsigned)priv->disp.width * priv->disp.height; i++) {
-		if (ingenic_slcd_pio_write_data_fast(priv, color & 0x00ffffff)) {
-			ret = -ETIMEDOUT;
-			break;
-		}
-	}
-	if (!ret)
-		ret = ingenic_slcd_poll_busy_timeout(priv);
-
-	mutex_unlock(&priv->tx_lock);
-	return ret;
-}
-
 /* Native XRGB8888 (masked to RGB888) over PIO. */
-static int ingenic_slcd_pio_frame(struct ingenic_slcd_drm *priv)
-{
-	const u32 *src = priv->frame_cpu;
-	unsigned i;
-	int ret = 0;
-
-	mutex_lock(&priv->tx_lock);
-
-	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
-			   JZ_SLCD_MCTRL_DMASTART | JZ_SLCD_MCTRL_DMATXEN, 0);
-	regmap_update_bits(priv->map, JZ_REG_SLCD_MCTRL,
-			   JZ_SLCD_MCTRL_DMAMODE, JZ_SLCD_MCTRL_DMAMODE);
-	ingenic_slcd_poll_busy_timeout(priv);
-
-	priv->rt_data.in_dma_mode = false;
-	ingenic_slcd_set_pio_mode(priv);
-	ingenic_slcd_pio_set_window(priv);
-
-	ingenic_slcd_pio_write_command(priv, 0x2c2c);
-	{
-		unsigned W = priv->disp.width;
-		unsigned H = priv->disp.height;
-		unsigned rot = priv->disp.pio_rotation % 360;
-		unsigned ow = (rot == 90 || rot == 270) ? H : W;
-		unsigned oh = (rot == 90 || rot == 270) ? W : H;
-
-		for (i = 0; i < ow * oh; i++) {
-			unsigned ox = i % ow, oy = i / ow;
-			unsigned sx, sy;
-			u32 p;
-
-			switch (rot) {
-			case 90:
-				sx = oy;
-				sy = H - 1 - ox;
-				break;
-			case 180:
-				sx = W - 1 - ox;
-				sy = H - 1 - oy;
-				break;
-			case 270:
-				sx = W - 1 - oy;
-				sy = ox;
-				break;
-			default:
-				sx = ox;
-				sy = oy;
-				break;
-			}
-			p = src[sy * W + sx];
-			if (ingenic_slcd_pio_write_data_fast(priv,
-						      p & 0x00ffffff)) {
-				ret = -ETIMEDOUT;
-				break;
-			}
-		}
-	}
-	if (!ret)
-		ret = ingenic_slcd_poll_busy_timeout(priv);
-
-	mutex_unlock(&priv->tx_lock);
-	return ret;
-}
 
 /* Build the exact word stream PIO would emit, for the DMA source. */
 
@@ -930,34 +670,42 @@ static ssize_t ingenic_slcd_sysfs_set_panel_power(struct device *dev,
 	return count;
 }
 
-static struct device_attribute ingenic_slcd_device_attrs_real[] = {
-	__ATTR(gpio_state, S_IRUGO,
-		ingenic_slcd_sysfs_show_gpio, NULL),
-	__ATTR(pio_fill, S_IWUSR, NULL, ingenic_slcd_sysfs_set_pio_fill),
-	__ATTR(tx_mode, S_IRUGO | S_IWUSR,
-		ingenic_slcd_sysfs_show_tx_mode, ingenic_slcd_sysfs_set_tx_mode),
-	__ATTR(pio_rotation, S_IRUGO | S_IWUSR,
-		ingenic_slcd_sysfs_show_pio_rotation, ingenic_slcd_sysfs_set_pio_rotation),
-	__ATTR(tx_stats, S_IRUGO,
-		ingenic_slcd_sysfs_show_tx_stats, NULL),
-	__ATTR(completion_mode, S_IRUGO | S_IWUSR,
-		ingenic_slcd_sysfs_show_completion_mode,
-		ingenic_slcd_sysfs_set_completion_mode),
-	__ATTR(idle_gate, S_IRUGO | S_IWUSR,
-		ingenic_slcd_sysfs_show_idle_gate, ingenic_slcd_sysfs_set_idle_gate),
-	__ATTR(panel_power, S_IRUGO | S_IWUSR,
-		ingenic_slcd_sysfs_show_panel_power, ingenic_slcd_sysfs_set_panel_power),
-};
+static struct device_attribute dev_attr_gpio_state =
+	__ATTR(gpio_state, 0444, ingenic_slcd_sysfs_show_gpio, NULL);
+static struct device_attribute dev_attr_pio_fill =
+	__ATTR(pio_fill, 0200, NULL, ingenic_slcd_sysfs_set_pio_fill);
+static struct device_attribute dev_attr_tx_mode =
+	__ATTR(tx_mode, 0644,
+	       ingenic_slcd_sysfs_show_tx_mode,
+	       ingenic_slcd_sysfs_set_tx_mode);
+static struct device_attribute dev_attr_pio_rotation =
+	__ATTR(pio_rotation, 0644,
+	       ingenic_slcd_sysfs_show_pio_rotation,
+	       ingenic_slcd_sysfs_set_pio_rotation);
+static struct device_attribute dev_attr_tx_stats =
+	__ATTR(tx_stats, 0444, ingenic_slcd_sysfs_show_tx_stats, NULL);
+static struct device_attribute dev_attr_completion_mode =
+	__ATTR(completion_mode, 0644,
+	       ingenic_slcd_sysfs_show_completion_mode,
+	       ingenic_slcd_sysfs_set_completion_mode);
+static struct device_attribute dev_attr_idle_gate =
+	__ATTR(idle_gate, 0644,
+	       ingenic_slcd_sysfs_show_idle_gate,
+	       ingenic_slcd_sysfs_set_idle_gate);
+static struct device_attribute dev_attr_panel_power =
+	__ATTR(panel_power, 0644,
+	       ingenic_slcd_sysfs_show_panel_power,
+	       ingenic_slcd_sysfs_set_panel_power);
 
 static struct attribute *ingenic_slcd_device_attrs[] = {
-	&ingenic_slcd_device_attrs_real[0].attr,
-	&ingenic_slcd_device_attrs_real[1].attr,
-	&ingenic_slcd_device_attrs_real[2].attr,
-	&ingenic_slcd_device_attrs_real[3].attr,
-	&ingenic_slcd_device_attrs_real[4].attr,
-	&ingenic_slcd_device_attrs_real[5].attr,
-	&ingenic_slcd_device_attrs_real[6].attr,
-	&ingenic_slcd_device_attrs_real[7].attr,
+	&dev_attr_gpio_state.attr,
+	&dev_attr_pio_fill.attr,
+	&dev_attr_tx_mode.attr,
+	&dev_attr_pio_rotation.attr,
+	&dev_attr_tx_stats.attr,
+	&dev_attr_completion_mode.attr,
+	&dev_attr_idle_gate.attr,
+	&dev_attr_panel_power.attr,
 	NULL,
 };
 
@@ -974,10 +722,9 @@ static int ingenic_slcd_connector_helper_get_modes(struct drm_connector *connect
 {
 	struct ingenic_slcd_drm *priv = drm_device_get_priv(connector->dev);
 	struct drm_display_mode *mode;
-
 	int i;
 
-	for (i=0; i<4; i++) {
+	for (i = 0; i < ARRAY_SIZE(priv->mode); i++) {
 		mode = drm_mode_duplicate(connector->dev, &priv->mode[i]);
 		if (!mode)
 			break;
@@ -1012,13 +759,14 @@ ingenic_slcd_simple_display_pipe_mode_valid(struct drm_simple_display_pipe *pipe
 {
 	struct ingenic_slcd_drm *priv = drm_device_get_priv(pipe->crtc.dev);
 	struct drm_display_mode *pmode;
+	int i;
 
-	for (int i=0; i<4; i++) {
+	for (i = 0; i < ARRAY_SIZE(priv->mode); i++) {
 		pmode = &priv->mode[i];
 
 		if (mode->hdisplay == pmode->hdisplay &&
-	   	mode->vdisplay == pmode->vdisplay &&
-	   	mode->clock == pmode->clock)
+		    mode->vdisplay == pmode->vdisplay &&
+		    mode->clock == pmode->clock)
 			return MODE_OK;
 	}
 
@@ -1026,7 +774,8 @@ ingenic_slcd_simple_display_pipe_mode_valid(struct drm_simple_display_pipe *pipe
 }
 
 static void
-ingenic_slcd_process_crtc_vblank_event(struct drm_crtc *crtc) {
+ingenic_slcd_process_crtc_vblank_event(struct drm_crtc *crtc)
+{
 	struct drm_crtc_state *crtc_state = crtc->state;
 	struct drm_pending_vblank_event *vb_event = crtc_state->event;
 
@@ -1104,20 +853,6 @@ ingenic_slcd_simple_display_pipe_disable(struct drm_simple_display_pipe *pipe)
 
 	x1000_slcdc_debug(priv->dev, "display disabled\n");
 }
-
-/* One-pass GEM -> native-order opaque DMA source (270-degree mapping). */
-
-/* Return a persistent mapping for @fb, creating or evicting as needed.
- * Caller must hold fb_cache_lock. */
-
-/* Cache-blocked 270-degree transpose of one framebuffer rectangle. */
-
-/* Merge two rectangles only when the union is not much larger than their
- * combined area, i.e. they overlap or are close enough that merging is free. */
-
-/* Collect the validated damage clips, merge cheap neighbours, and bound the
- * result.  Returns >0 with @rects filled, or 0 when there is no visible
- * damage (@no_damage set). */
 
 static void
 ingenic_slcd_simple_display_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -1232,9 +967,11 @@ event:
 static int
 ingenic_slcd_simple_display_pipe_enable_vblank(struct drm_simple_display_pipe *pipe)
 {
-	/* PIO frames complete synchronously in .update(). There is no
+	/*
+	 * PIO frames complete synchronously in .update(). There is no
 	 * hardware vblank the atomic helper can wait on, so refuse vblank
-	 * gets; the pending event is then sent directly. */
+	 * gets; the pending event is then sent directly.
+	 */
 	return -EINVAL;
 }
 
@@ -1451,9 +1188,11 @@ static int ingenic_slcd_bind(struct device *dev)
 		dev_err(dev, "Failed to allocate coherent frame buffer\n");
 		return -ENOMEM;
 	}
-	/* Cached, physically contiguous source buffer with streaming DMA
+	/*
+	 * Cached, physically contiguous source buffer with streaming DMA
 	 * mapping.  Coherent allocations are uncached on this MIPS port and
-	 * the per-pixel uncached writes dominated frame preparation. */
+	 * the per-pixel uncached writes dominated frame preparation.
+	 */
 	priv->dma_src_cpu = alloc_pages_exact(priv->frame_size, GFP_KERNEL);
 	if (!priv->dma_src_cpu) {
 		dev_err(dev, "Failed to allocate cached DMA source\n");
@@ -1530,9 +1269,11 @@ static void ingenic_slcd_hotplug_work(struct work_struct *work)
 	struct ingenic_slcd_drm *priv =
 		container_of(to_delayed_work(work), struct ingenic_slcd_drm, hotplug_work);
 
-	/* The initial fbdev hotplug can race with panel bring-up. Retry once
+	/*
+	 * The initial fbdev hotplug can race with panel bring-up. Retry once
 	 * the panel has settled so the display pipe is enabled without
-	 * requiring a userspace modeset. */
+	 * requiring a userspace modeset.
+	 */
 	if (priv->drm.fb_helper)
 		drm_fb_helper_hotplug_event(priv->drm.fb_helper);
 }
@@ -1566,12 +1307,14 @@ static void ingenic_slcd_unbind(struct device *dev)
 static int ingenic_slcd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+
 	return ingenic_slcd_bind(dev);
 }
 
 static int ingenic_slcd_remove(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+
 	ingenic_slcd_unbind(dev);
 	return 0;
 }
@@ -1579,8 +1322,9 @@ static int ingenic_slcd_remove(struct platform_device *pdev)
 static int __maybe_unused ingenic_slcd_suspend(struct device *dev)
 {
 	struct ingenic_slcd_drm *priv = dev_get_drvdata(dev);
+	int ret;
 
-	int ret = drm_mode_config_helper_suspend(&priv->drm);
+	ret = drm_mode_config_helper_suspend(&priv->drm);
 	if (ret)
 		return ret;
 
